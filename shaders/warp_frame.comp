@@ -1,0 +1,285 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SrcBuffer {
+    uint srcWords[];
+};
+
+layout(std430, binding = 1) writeonly buffer DstBuffer {
+    uint dstWords[];
+};
+
+layout(push_constant) uniform PushConstants {
+    int srcW;
+    int srcH;
+    int dstW;
+    int dstH;
+    int bitDepth;      // 32, 16, or 8
+    int quality;       // 0 = Lanczos4, 1 = Bicubic, 2 = Bilinear
+    int edgeFill;      // 0 = Black, 1 = Reflect, 2 = Replicate
+    int clampNegRgb;   // 1 = clamp negative Lanczos/Bicubic RGB ringing to 0.0
+    float splitWipe;   // 0.0..1.0
+    float h00, h01, h02;
+    float h10, h11, h12;
+    float h20, h21, h22;
+} pc;
+
+const float PI = 3.14159265358979323846;
+
+int reflectCoord(int p, int len) {
+    if (len <= 1) return 0;
+    int period = 2 * (len - 1);
+    p = abs(p) % period;
+    return (p >= len) ? (period - p) : p;
+}
+
+vec4 loadPixel(int x, int y) {
+    if (x < 0 || x >= pc.srcW || y < 0 || y >= pc.srcH) {
+        if (pc.edgeFill == 0) {
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        } else if (pc.edgeFill == 1) {
+            x = reflectCoord(x, pc.srcW);
+            y = reflectCoord(y, pc.srcH);
+        } else {
+            x = clamp(x, 0, pc.srcW - 1);
+            y = clamp(y, 0, pc.srcH - 1);
+        }
+    }
+
+    uint pixIdx = uint(y) * uint(pc.srcW) + uint(x);
+    if (pc.bitDepth == 32) {
+        uint base = pixIdx * 4u;
+        return vec4(
+            uintBitsToFloat(srcWords[base + 0u]),
+            uintBitsToFloat(srcWords[base + 1u]),
+            uintBitsToFloat(srcWords[base + 2u]),
+            uintBitsToFloat(srcWords[base + 3u])
+        );
+    } else if (pc.bitDepth == 16) {
+        uint base = pixIdx * 2u;
+        vec2 rg = unpackUnorm2x16(srcWords[base + 0u]);
+        vec2 ba = unpackUnorm2x16(srcWords[base + 1u]);
+        return vec4(rg.x, rg.y, ba.x, ba.y);
+    } else {
+        return unpackUnorm4x8(srcWords[pixIdx]);
+    }
+}
+
+void storePixel(int x, int y, vec4 col) {
+    uint pixIdx = uint(y) * uint(pc.dstW) + uint(x);
+    if (pc.bitDepth == 32) {
+        uint base = pixIdx * 4u;
+        dstWords[base + 0u] = floatBitsToUint(col.r);
+        dstWords[base + 1u] = floatBitsToUint(col.g);
+        dstWords[base + 2u] = floatBitsToUint(col.b);
+        dstWords[base + 3u] = floatBitsToUint(col.a);
+    } else if (pc.bitDepth == 16) {
+        vec4 c = clamp(col, vec4(0.0), vec4(1.0));
+        uint base = pixIdx * 2u;
+        dstWords[base + 0u] = packUnorm2x16(c.rg);
+        dstWords[base + 1u] = packUnorm2x16(c.ba);
+    } else {
+        dstWords[pixIdx] = packUnorm4x8(clamp(col, vec4(0.0), vec4(1.0)));
+    }
+}
+
+float lanczos4Weight(float x) {
+    float ax = abs(x);
+    if (ax < 1e-5) return 1.0;
+    if (ax >= 4.0) return 0.0;
+    float pix = PI * ax;
+    return (sin(pix) / pix) * (sin(pix * 0.25) / (pix * 0.25));
+}
+
+float cubicWeight(float x) {
+    float ax = abs(x);
+    if (ax < 1.0) {
+        return (1.25 * ax - 2.25) * ax * ax + 1.0;
+    } else if (ax < 2.0) {
+        return ((-0.75 * ax + 3.75) * ax - 6.0) * ax + 3.0;
+    }
+    return 0.0;
+}
+
+vec4 sampleLanczos4(vec2 p) {
+    int ix = int(floor(p.x));
+    int iy = int(floor(p.y));
+    float fx = p.x - float(ix);
+    float fy = p.y - float(iy);
+
+    // Exact trigonometric identity: sin(pi*(k - f)) = (-1)^(k+1) * sin(pi*f),
+    // and sin(pi/4*(k - f)) rotates by 45 deg per tap -> only 2 sin/cos per axis!
+    float wx[8];
+    float wy[8];
+    float sumX = 0.0;
+    float sumY = 0.0;
+
+    float sx1 = sin(PI * fx);
+    float sy1 = sin(PI * fy);
+    float qx = (PI * 0.25) * fx;
+    float qy = (PI * 0.25) * fy;
+    float sxq = sin(qx), cxq = cos(qx);
+    float syq = sin(qy), cyq = cos(qy);
+    const float S = 0.7071067811865475; // sqrt(2)/2
+
+    // sin(pi/4 * (k - f)) for k = -3, -2, -1, 0, 1, 2, 3, 4
+    float sinQx[8] = float[8](
+        -S * (cxq + sxq), -cxq, -S * (cxq - sxq), -sxq,
+         S * (cxq - sxq),  cxq,  S * (cxq + sxq),  sxq
+    );
+    float sinQy[8] = float[8](
+        -S * (cyq + syq), -cyq, -S * (cyq - syq), -syq,
+         S * (cyq - syq),  cyq,  S * (cyq + syq),  syq
+    );
+
+    const float invPi2_4 = 4.0 / (PI * PI);
+    for (int i = 0; i < 8; ++i) {
+        float d = float(i - 3);
+        float sign = ((i & 1) == 0) ? 1.0 : -1.0; // (-1)^(k+1) for k = i - 3
+
+        float dx = d - fx;
+        float wxi = (abs(dx) < 1e-5) ? 1.0 : ((sign * sx1) * sinQx[i] * invPi2_4 / (dx * dx));
+        wx[i] = wxi;
+        sumX += wxi;
+
+        float dy = d - fy;
+        float wyi = (abs(dy) < 1e-5) ? 1.0 : ((sign * sy1) * sinQy[i] * invPi2_4 / (dy * dy));
+        wy[i] = wyi;
+        sumY += wyi;
+    }
+    float invX = 1.0 / max(sumX, 1e-6);
+    float invY = 1.0 / max(sumY, 1e-6);
+    for (int i = 0; i < 8; ++i) {
+        wx[i] *= invX;
+        wy[i] *= invY;
+    }
+
+    vec4 acc = vec4(0.0);
+    // Fast interior path: zero border branches for 98%+ of pixels!
+    if (ix >= 3 && ix + 4 < pc.srcW && iy >= 3 && iy + 4 < pc.srcH && pc.bitDepth == 32) {
+        for (int j = 0; j < 8; ++j) {
+            uint rowBase = (uint(iy + j - 3) * uint(pc.srcW) + uint(ix - 3)) * 4u;
+            vec4 rowAcc = vec4(0.0);
+            for (int i = 0; i < 8; ++i) {
+                uint b = rowBase + uint(i) * 4u;
+                vec4 px = vec4(
+                    uintBitsToFloat(srcWords[b + 0u]),
+                    uintBitsToFloat(srcWords[b + 1u]),
+                    uintBitsToFloat(srcWords[b + 2u]),
+                    uintBitsToFloat(srcWords[b + 3u])
+                );
+                rowAcc += px * wx[i];
+            }
+            acc += rowAcc * wy[j];
+        }
+    } else {
+        for (int j = 0; j < 8; ++j) {
+            vec4 rowAcc = vec4(0.0);
+            int sy = iy + j - 3;
+            for (int i = 0; i < 8; ++i) {
+                rowAcc += loadPixel(ix + i - 3, sy) * wx[i];
+            }
+            acc += rowAcc * wy[j];
+        }
+    }
+    return acc;
+}
+
+vec4 sampleBicubic(vec2 p) {
+    int ix = int(floor(p.x));
+    int iy = int(floor(p.y));
+    float fx = p.x - float(ix);
+    float fy = p.y - float(iy);
+
+    float wx[4];
+    float wy[4];
+    float sumX = 0.0;
+    float sumY = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        float d = float(i - 1);
+        wx[i] = cubicWeight(d - fx);
+        wy[i] = cubicWeight(d - fy);
+        sumX += wx[i];
+        sumY += wy[i];
+    }
+    float invX = 1.0 / max(sumX, 1e-6);
+    float invY = 1.0 / max(sumY, 1e-6);
+    for (int i = 0; i < 4; ++i) {
+        wx[i] *= invX;
+        wy[i] *= invY;
+    }
+
+    vec4 acc = vec4(0.0);
+    for (int j = 0; j < 4; ++j) {
+        vec4 rowAcc = vec4(0.0);
+        int sy = iy + j - 1;
+        for (int i = 0; i < 4; ++i) {
+            rowAcc += loadPixel(ix + i - 1, sy) * wx[i];
+        }
+        acc += rowAcc * wy[j];
+    }
+    return acc;
+}
+
+vec4 sampleBilinear(vec2 p) {
+    int ix = int(floor(p.x));
+    int iy = int(floor(p.y));
+    float fx = p.x - float(ix);
+    float fy = p.y - float(iy);
+
+    vec4 c00 = loadPixel(ix, iy);
+    vec4 c10 = loadPixel(ix + 1, iy);
+    vec4 c01 = loadPixel(ix, iy + 1);
+    vec4 c11 = loadPixel(ix + 1, iy + 1);
+    return mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int oy = int(gl_GlobalInvocationID.y);
+    if (ox >= pc.dstW || oy >= pc.dstH) return;
+
+    // Split comparison wipe (Left = Stabilized, Right = Original)
+    if (pc.splitWipe < 0.999) {
+        int splitX = int(round(pc.splitWipe * float(pc.dstW)));
+        int barW = max(2, pc.dstW / 960);
+        if (abs(ox - splitX) <= barW / 2) {
+            storePixel(ox, oy, vec4(1.0, 1.0, 1.0, 1.0));
+            return;
+        }
+        if (ox > splitX) {
+            int sx = (pc.srcW == pc.dstW) ? ox : int(round(float(ox) * (float(pc.srcW) / float(pc.dstW))));
+            int sy = (pc.srcH == pc.dstH) ? oy : int(round(float(oy) * (float(pc.srcH) / float(pc.dstH))));
+            storePixel(ox, oy, loadPixel(sx, sy));
+            return;
+        }
+    }
+
+    float fx = float(ox);
+    float fy = float(oy);
+    float sw = pc.h20 * fx + pc.h21 * fy + pc.h22;
+    float invW = 1.0 / max(sw, 1e-6);
+    vec2 srcPx = vec2(
+        (pc.h00 * fx + pc.h01 * fy + pc.h02) * invW,
+        (pc.h10 * fx + pc.h11 * fy + pc.h12) * invW
+    );
+
+    vec4 col;
+    if (pc.quality == 0) {
+        col = sampleLanczos4(srcPx);
+    } else if (pc.quality == 1) {
+        col = sampleBicubic(srcPx);
+    } else {
+        col = sampleBilinear(srcPx);
+    }
+
+    if (pc.bitDepth == 32) {
+        if (pc.clampNegRgb != 0) {
+            col.rgb = max(col.rgb, vec3(0.0));
+        }
+        col.a = clamp(col.a, 0.0, 1.0);
+    }
+
+    storePixel(ox, oy, col);
+}

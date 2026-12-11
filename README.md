@@ -1,0 +1,132 @@
+# LightFlow Stabilizer
+
+**LightFlow Stabilizer** is an open-source, non-destructive optical-flow video stabilization plugin built on the **OpenFX 1.4** standard for **Lightworks on Linux** (and compatible with other OpenFX 1.4 hosts).
+
+It is designed to keep you inside your NLE—stabilizing handheld footage directly on your timeline with studio-grade camera path optimization, zero extra intermediate video files, multi-vendor GPU acceleration (**NVIDIA CUDA**, **OpenGL**, **Vulkan**), and strict preservation of original image sharpness and dynamic range.
+
+> **Documentation:** [User Guide](docs/USER_GUIDE.md) · [Design Philosophy](docs/PHILOSOPHY.md) · [Contributing & Building](CONTRIBUTING.md) · [License](LICENSE)
+
+---
+
+## Highlights
+
+- **Non-Destructive Timeline Effect** — Creates zero intermediate video files. Only a tiny compressed motion trajectory (a few kilobytes) is stored inside the effect's persistent OpenFX parameters, traveling automatically with your project and background exports.
+- **Three Switchable Motion Models (Single-Pass Analysis)**
+  - **Perspective (8-DOF Homography):** Corrects pan, tilt, roll, zoom, and perspective/keystone wobble, with automatic matrix conditioning checks and safe fallback.
+  - **Similarity (4-DOF):** Corrects pan, tilt, roll, and zoom — ideal for handheld shots with foreground parallax.
+  - **Translation (2-DOF):** Corrects X/Y shake only — decoupled from roll so rotating shots never leak bogus shifts.
+  - All three models are estimated in one bidirectional optical-flow pass, so switching modes is instantaneous with no re-analysis.
+- **Cinematographic Path Optimization**
+  - **Cinematic L1 (Optimal Path):** Fast `O(N)` banded IRLS solver operating in `SL(3)` Lie-algebra space produces tripod-steady holds, silky constant-velocity pans, and smooth ease-in/out without cumulative drift.
+  - **Zero-Phase Gaussian:** Boundary-reflected low-pass smoothing for fast continuous action.
+  - **Camera Lock:** Locks shots to the clip's midpoint reference frame to cut required crop zoom in half.
+  - **Automatic Scene Cut Detection:** Splits trajectories cleanly at hard cuts so neighboring shots never affect each other.
+- **Original Video Quality Preservation**
+  - **Native 32-bit Float (HDR/Log), 16-bit, and 8-bit Processing:** Optical flow runs on a CLAHE-enhanced luma proxy while final warping operates directly on full-resolution, full-bit-depth host frames without clamping HDR highlights (`> 1.0`).
+  - **Lanczos-4 / Bicubic / Bilinear Resampling:** Defaults to **Lanczos-4** with a non-negative float ringing guard to keep original sharpness and micro-contrast.
+  - **Exact Analytical Auto-Zoom & Cropping Ratio:** Computes the exact minimum zoom across all four projected corners so black borders never appear, while **Cropping Ratio** smoothly dampens isolated extreme jolts so one bad bump never ruins sharpness across the whole clip.
+  - **Bit-Exact Passthrough:** Untouched or identity frames copy byte-for-byte with zero generational loss.
+- **Multi-Tier Cross-Vendor GPU Acceleration + Fast CPU Fallback**
+  - **Tier 1 — Zero-Copy OpenFX CUDA & OpenGL:** Warps directly in VRAM when the host provides CUDA device pointers or OpenGL textures.
+  - **Tier 2A — 4-Stream Pinned Async CUDA (NVIDIA):** Dynamically loads `libcuda.so.1` at runtime (no CUDA Toolkit required!) with embedded forward-compatible PTX (`sm_75+`).
+  - **Tier 2B — Vulkan Compute (NVIDIA, AMD RADV, Intel ANV):** Dynamically loads `libvulkan.so.1` with embedded SPIR-V, prefers discrete GPUs over integrated GPUs, and skips software `llvmpipe`.
+  - **Tier 3 — Fast Multi-Core SIMD CPU Fallback:** Parallel LUT-based Lanczos-4/Bicubic engine for systems without a dedicated GPU.
+- **Live Native Linux Progress Bar** — Shows live percentage, frame counter, ETA, and a working **Cancel** button during analysis (`kdialog` on KDE Plasma, `zenity` / `yad` on GNOME/XFCE).
+
+---
+
+## Quick Install (Linux)
+
+### 1. Install Prerequisites
+
+- **Ubuntu / Debian / TUXEDO OS / Linux Mint:**
+  ```bash
+  sudo apt update
+  sudo apt install build-essential cmake libopencv-dev zlib1g-dev libgl-dev libvulkan-dev
+  ```
+- **Fedora:**
+  ```bash
+  sudo dnf install gcc-c++ cmake opencv-devel zlib-devel mesa-libGL-devel vulkan-headers
+  ```
+- **Arch Linux / Manjaro:**
+  ```bash
+  sudo pacman -S base-devel cmake opencv zlib libglvnd vulkan-headers
+  ```
+
+*(Vulkan headers are optional; NVIDIA CUDA uses embedded PTX and loads `libcuda.so.1` dynamically at runtime, so the CUDA Toolkit is not required to build or run. For the native progress bar, `kdialog` on KDE Plasma or `zenity` on GNOME/XFCE is detected automatically.)*
+
+### 2. Build & Install from Any Folder
+
+Clone or download this repository anywhere on your system, open a terminal inside it, and run:
+
+```bash
+chmod +x install.sh
+./install.sh
+```
+
+This builds `LightFlowStabilizer.ofx.bundle` in Release mode, installs it to `/usr/OFX/Plugins/` (override with `OFX_INSTALL_DIR=/custom/path ./install.sh`), and refreshes Lightworks' OpenFX plugin cache.
+
+To compile without installing:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+```
+
+---
+
+## Quick Start in Lightworks
+
+1. Apply **VFX → Plugins → Stabilize → LightFlow Stabilizer** to a clip on your timeline.
+2. Click **Stabilize** — a progress bar tracks optical flow analysis across the clip (you can cancel anytime).
+3. Adjust **Mode**, **Smooth**, **Strength**, **Cropping Ratio**, **Camera Lock**, and **Zoom** live without re-analyzing.
+4. Drag **Compare Split Wipe** to inspect Stabilized (left) vs Original (right).
+5. Export normally — your stabilization data is saved directly inside the Lightworks project.
+
+For a full walkthrough of every control, shooting recipes, and 4K export speed tips, read the **[User Guide](docs/USER_GUIDE.md)**.
+
+---
+
+## Project Layout
+
+```text
+LightFlowStabilizer/
+├── CMakeLists.txt            # Release build, optional shader rebuilds, test harness
+├── install.sh                # Portable build + install script for Linux
+├── LICENSE                   # MIT License
+├── CONTRIBUTING.md           # Developer & porting guide
+├── docs/
+│   ├── PHILOSOPHY.md         # Architecture & design philosophy
+│   └── USER_GUIDE.md         # Complete editor manual, presets & troubleshooting
+├── shaders/
+│   ├── warp_frame.cu         # CUDA kernel source (compiled to embedded PTX)
+│   └── warp_frame.comp       # Vulkan GLSL compute shader (compiled to embedded SPIR-V)
+├── src/
+│   ├── MathUtils.h           # SL(3) Lie algebra, pixel-center symmetry, analytical auto-zoom
+│   ├── MotionTracker.*       # Grid-bucketed features + bidirectional LK optical flow + cuts
+│   ├── PathSolver.*          # Banded O(N) L1/IRLS cinematographic path & crop barrier
+│   ├── TrajectoryCodec.*     # Compact zlib + base64 persistent OFX serialization
+│   ├── FrameWarper.*         # 32f/16u/8u dispatcher + fast multi-core SIMD CPU warper
+│   ├── GpuWarperCuda.*       # Dynamic libcuda.so.1 (Zero-Copy OFX CUDA + 4-stream pinned async)
+│   ├── GpuWarperGL.*         # Zero-Copy OpenFX OpenGL 3.3 Core GLSL shader
+│   ├── GpuWarperVulkan.*     # Dynamic libvulkan.so.1 cross-vendor compute warper
+│   ├── ProgressUI.*          # Native Linux progress dialog (kdialog / zenity / yad)
+│   └── LightFlowOFX.cpp      # OpenFX 1.4 plugin entry point & lifecycle
+├── tests/
+│   └── test_ofx_harness.cpp  # Real OpenFX 1.4 host simulator, regression & GPU/CPU benchmarks
+└── third_party/
+    └── openfx/include/       # Official OpenFX 1.4 C API headers (BSD-3-Clause)
+```
+
+---
+
+## Platform Support
+
+- **Officially supported:** **Linux** (`x86_64` and `arm64`).
+- **Other OS (Windows / macOS):** The core C++17 / OpenCV / zlib / OpenFX 1.4 engine is standard cross-platform code (and `GpuWarperCuda.cpp` already includes `nvcuda.dll` dynamic loading), so community ports to Windows or macOS are straightforward with CMake. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+
+## License & Third-Party Notices
+
+- LightFlow Stabilizer source code is licensed under the **[MIT License](LICENSE)**.
+- OpenFX API headers in `third_party/openfx/include/` are licensed under the **[BSD-3-Clause License](third_party/openfx/LICENSE)** by the OpenFX project.
+- Uses **OpenCV** (Apache 2.0) and **zlib** (zlib License).

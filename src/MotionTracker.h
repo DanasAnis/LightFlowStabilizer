@@ -1,0 +1,91 @@
+#pragma once
+
+#include "MathUtils.h"
+
+#include <opencv2/core.hpp>
+
+#include <cstdint>
+#include <vector>
+
+namespace lfstab {
+
+struct FrameStepMotion {
+    int frame{0};
+    // Normalized centered step transforms mapping frame (t-1) -> frame (t):
+    // Perspective: full 3x3 homography normalized with H(2,2)=1 (or det=1)
+    cv::Matx33d H_persp{cv::Matx33d::eye()};
+    // Similarity: dx, dy (normalized), dAngle (radians), dLogScale (ln(s))
+    double simDx{0.0};
+    double simDy{0.0};
+    double simAngle{0.0};
+    double simLogScale{0.0};
+    // Translation: dx, dy (normalized)
+    double transDx{0.0};
+    double transDy{0.0};
+
+    float inlierRatio{1.0f};
+    uint16_t inlierCount{0};
+    uint8_t flags{0}; // bit 0: scene cut, bit 1: persp fallback to sim
+
+    static constexpr uint8_t kFlagCut = 1u << 0;
+    static constexpr uint8_t kFlagPerspFallback = 1u << 1;
+
+    cv::Matx33d stepMatrixForMode(StabilizeMode mode) const {
+        if (flags & kFlagCut) return cv::Matx33d::eye();
+        if (mode == StabilizeMode::Perspective && !(flags & kFlagPerspFallback)) {
+            return H_persp;
+        }
+        if (mode == StabilizeMode::Translation) {
+            return cv::Matx33d(
+                1.0, 0.0, transDx,
+                0.0, 1.0, transDy,
+                0.0, 0.0, 1.0
+            );
+        }
+        // Similarity (4-DOF)
+        const double s = std::exp(std::clamp(simLogScale, -0.35, 0.35));
+        const double c = std::cos(simAngle) * s;
+        const double sn = std::sin(simAngle) * s;
+        return cv::Matx33d(
+            c, -sn, simDx,
+            sn,  c, simDy,
+            0.0, 0.0, 1.0
+        );
+    }
+};
+
+struct AnalysisConfig {
+    int proxyWidth{960};      // 640 (Fast), 960 (Standard), 1280 (High)
+    double centerMask{0.0};   // 0.0..0.7 optional center exclusion fraction
+    int gridCols{8};
+    int gridRows{6};
+    int maxFeaturesPerCell{18};
+};
+
+// Lightweight view over an OFX RGBA image buffer (8u, 16u, or 32f)
+struct ImageView {
+    cv::Mat mat;      // CV_8UC4, CV_16UC4, or CV_32FC4 (always positive stride)
+    int width{0};
+    int height{0};
+    int bitDepth{8};  // 8, 16, or 32
+    bool bottomUp{false};
+    bool valid{false};
+};
+
+class MotionTracker {
+public:
+    // Convert any 8u/16u/32f RGBA frame into a CLAHE-enhanced 8-bit luma proxy
+    // suitable for accurate optical flow across Rec.709, Log, and HDR footage.
+    static cv::Mat buildLumaProxy(const ImageView& view, int targetWidth);
+
+    // Fast 64-bit spatial content hash on a grayscale proxy (detects duplicate/static frames)
+    static uint64_t computeProxyHash(const cv::Mat& gray);
+
+    // Estimate step motion mapping prevGray -> currGray in centered normalized coords.
+    static FrameStepMotion estimateStep(const cv::Mat& prevGray,
+                                        const cv::Mat& currGray,
+                                        int frameIndex,
+                                        const AnalysisConfig& cfg);
+};
+
+} // namespace lfstab
