@@ -32,7 +32,7 @@ LIGHTFLOW_NO_GUI_PROGRESS=1 ./build/test_ofx_harness \
 
 The core C++17 engine (`MathUtils`, `MotionTracker`, `PathSolver`, `TrajectoryCodec`, `FrameWarper`, `LightFlowOFX`) is cross-platform:
 - `GpuWarperCuda.cpp` already supports dynamic `nvcuda.dll` loading on Windows (`#ifdef _WIN32`).
-- `ProgressUI.cpp` is `#ifdef __linux__`-guarded and degrades cleanly to a no-op (leaving host `OfxProgressSuiteV1` active) on non-Linux systems.
+- `ProgressUI.cpp` + `ProgressUI_mac.mm` provide built-in zero-dependency native progress bar dialogs on Linux (`kdialog`/`zenity`/`yad`), Windows (`comctl32`/`user32` Win32 UI thread), and macOS (`Cocoa` `NSPanel` + `NSProgressIndicator`), all wired automatically in `CMakeLists.txt` (`Win64` / `MacOS` / `Linux-x86-64` / `Linux-arm-64`).
 - `CMakeLists.txt` sets the OpenFX architecture folder (`Linux-x86-64` / `Linux-arm-64`); for Windows/macOS ports, add `Win64` or `MacOS` bundle output targets and dynamic `LoadLibrary` / `wglGetProcAddress` equivalents in `GpuWarperVulkan.cpp` / `GpuWarperGL.cpp`.
 
 ## Code & Dependency Guidelines

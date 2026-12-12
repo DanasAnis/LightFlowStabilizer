@@ -38,7 +38,7 @@ endif()
 
 set(OFX_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openfx/include")
 
-add_library(LightFlowStabilizer MODULE
+set(LIGHTFLOW_SOURCES
     src/MotionTracker.cpp
     src/PathSolver.cpp
     src/TrajectoryCodec.cpp
@@ -51,6 +51,14 @@ add_library(LightFlowStabilizer MODULE
     "${WARP_SPV_HEADER}"
 )
 
+if(APPLE)
+    enable_language(OBJCXX)
+    list(APPEND LIGHTFLOW_SOURCES src/ProgressUI_mac.mm)
+    set_source_files_properties(src/ProgressUI_mac.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+endif()
+
+add_library(LightFlowStabilizer MODULE ${LIGHTFLOW_SOURCES})
+
 target_include_directories(LightFlowStabilizer PRIVATE
     "${OFX_INCLUDE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -62,6 +70,13 @@ target_link_libraries(LightFlowStabilizer PRIVATE
     ZLIB::ZLIB
     ${CMAKE_DL_LIBS}
 )
+
+if(WIN32)
+    target_link_libraries(LightFlowStabilizer PRIVATE comctl32 user32)
+elseif(APPLE)
+    find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
+    target_link_libraries(LightFlowStabilizer PRIVATE "${COCOA_FRAMEWORK}")
+endif()
 
 if(OpenGL_FOUND)
     target_link_libraries(LightFlowStabilizer PRIVATE OpenGL::GL)
@@ -92,7 +107,11 @@ set_target_properties(LightFlowStabilizer PROPERTIES
     SUFFIX ".ofx"
 )
 
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+if(WIN32)
+    set(OFX_ARCH_DIR "Win64")
+elseif(APPLE)
+    set(OFX_ARCH_DIR "MacOS")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     set(OFX_ARCH_DIR "Linux-x86-64")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
     set(OFX_ARCH_DIR "Linux-arm-64")

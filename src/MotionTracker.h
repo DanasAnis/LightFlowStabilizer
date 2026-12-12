@@ -42,6 +42,17 @@ struct FrameStepMotion {
                 0.0, 0.0, 1.0
             );
         }
+        if (mode == StabilizeMode::TranslationHorizon) {
+            // Pure 3-DOF rigid Euclidean motion: X/Y translation + Z-axis horizon roll ONLY
+            // (scale locked strictly to 1.0, zero perspective/keystone warping!)
+            const double c = std::cos(simAngle);
+            const double sn = std::sin(simAngle);
+            return cv::Matx33d(
+                c, -sn, simDx,
+                sn,  c, simDy,
+                0.0, 0.0, 1.0
+            );
+        }
         // Similarity (4-DOF)
         const double s = std::exp(std::clamp(simLogScale, -0.35, 0.35));
         const double c = std::cos(simAngle) * s;

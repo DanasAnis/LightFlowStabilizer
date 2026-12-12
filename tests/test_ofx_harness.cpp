@@ -724,13 +724,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Evaluate Perspective (0), Similarity (1), Translation (2) with ZERO re-analysis!
-    const char* modeNames[3] = {"Perspective", "Similarity", "Translation"};
+    // Evaluate Perspective (0), Similarity (1), Translation (2), and Translation + Horizon (3) with ZERO re-analysis!
+    const char* modeNames[4] = {"Perspective", "Similarity", "Translation", "Translation + Horizon"};
     int srcBlackTotal = 0;
     for (int f = 0; f < kFrames; ++f) srcBlackTotal += countBlackBorderPixels32f(gSim.srcFrames[f]);
     std::cout << "  (Reference raw source border dark pixels from HDR cubic ringing: " << srcBlackTotal << ")\n";
 
-    for (int m = 0; m < 3; ++m) {
+    for (int m = 0; m < 4; ++m) {
         instA->paramSet.params["mode"]->intVal = m;
         instA->paramSet.params["smooth"]->doubleVal = 0.55;
         instA->paramSet.params["croppingRatio"]->doubleVal = 0.25; // allow enough crop for large synthetic shake
@@ -775,7 +775,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::cout << "[PASS] Test 1: Perspective, Similarity, Translation shake reduction, HDR >1.0 preserved, 0 black borders\n";
+    std::cout << "[PASS] Test 1: Perspective, Similarity, Translation, and Translation + Horizon verified\n";
 
     // ------------------------------------------------------------------------
     // TEST 2: Lanczos-4 vs Bilinear Quality Preservation & Camera Lock

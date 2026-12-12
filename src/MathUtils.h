@@ -10,9 +10,10 @@
 namespace lfstab {
 
 enum class StabilizeMode : int {
-    Perspective = 0, // 8-DOF Homography (Pan, Tilt, Roll, Zoom, Perspective)
-    Similarity  = 1, // 4-DOF (Pan, Tilt, Roll, Zoom)
-    Translation = 2  // 2-DOF (Pan, Tilt only)
+    Perspective        = 0, // 8-DOF Homography (Pan, Tilt, Roll, Zoom, Perspective)
+    Similarity         = 1, // 4-DOF (Pan, Tilt, Roll, Zoom)
+    Translation        = 2, // 2-DOF (Pan, Tilt only)
+    TranslationHorizon = 3  // 3-DOF Rigid (Pan, Tilt + Horizon/Roll Lock — no zoom/perspective warp)
 };
 
 enum class PathSolverType : int {

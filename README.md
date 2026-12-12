@@ -11,11 +11,12 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
 ## Highlights
 
 - **Non-Destructive Timeline Effect** — Creates zero intermediate video files. Only a tiny compressed motion trajectory (a few kilobytes) is stored inside the effect's persistent OpenFX parameters, traveling automatically with your project and background exports.
-- **Three Switchable Motion Models (Single-Pass Analysis)**
+- **Four Switchable Motion Models (Single-Pass Analysis)**
   - **Perspective (8-DOF Homography):** Corrects pan, tilt, roll, zoom, and perspective/keystone wobble, with automatic matrix conditioning checks and safe fallback.
   - **Similarity (4-DOF):** Corrects pan, tilt, roll, and zoom — ideal for handheld shots with foreground parallax.
+  - **Translation + Horizon (3-DOF Rigid):** Corrects X/Y shake and locks horizon/vertical roll (Z-axis rotation) with **zero zoom pumping and zero perspective warping** — great for architectural, horizon, and parallax shots where Perspective feels wobbly.
   - **Translation (2-DOF):** Corrects X/Y shake only — decoupled from roll so rotating shots never leak bogus shifts.
-  - All three models are estimated in one bidirectional optical-flow pass, so switching modes is instantaneous with no re-analysis.
+  - All four models are derived from one bidirectional optical-flow pass, so switching modes is instantaneous with no re-analysis.
 - **Cinematographic Path Optimization**
   - **Cinematic L1 (Optimal Path):** Fast `O(N)` banded IRLS solver operating in `SL(3)` Lie-algebra space produces tripod-steady holds, silky constant-velocity pans, and smooth ease-in/out without cumulative drift.
   - **Zero-Phase Gaussian:** Boundary-reflected low-pass smoothing for fast continuous action.
@@ -31,7 +32,7 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
   - **Tier 2A — 4-Stream Pinned Async CUDA (NVIDIA):** Dynamically loads `libcuda.so.1` at runtime (no CUDA Toolkit required!) with embedded forward-compatible PTX (`sm_75+`).
   - **Tier 2B — Vulkan Compute (NVIDIA, AMD RADV, Intel ANV):** Dynamically loads `libvulkan.so.1` with embedded SPIR-V, prefers discrete GPUs over integrated GPUs, and skips software `llvmpipe`.
   - **Tier 3 — Fast Multi-Core SIMD CPU Fallback:** Parallel LUT-based Lanczos-4/Bicubic engine for systems without a dedicated GPU.
-- **Live Native Linux Progress Bar** — Shows live percentage, frame counter, ETA, and a working **Cancel** button during analysis (`kdialog` on KDE Plasma, `zenity` / `yad` on GNOME/XFCE).
+- **Built-In Cross-Platform Progress Bar** — Supports `OfxProgressSuiteV2`/`V1` plus a responsive native progress window with percentage, frame counter, ETA, and **Cancel** button on Linux (`kdialog` / `zenity` / `yad`), Windows (built-in Win32 progress window on its own UI thread), and macOS (built-in Cocoa `NSPanel` + `NSProgressIndicator`).
 
 ---
 

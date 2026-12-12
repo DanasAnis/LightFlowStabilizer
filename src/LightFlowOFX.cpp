@@ -72,8 +72,9 @@ static OfxHost*               gHost          = nullptr;
 static OfxImageEffectSuiteV1* gEffectSuite   = nullptr;
 static OfxPropertySuiteV1*    gPropSuite     = nullptr;
 static OfxParameterSuiteV1*   gParamSuite    = nullptr;
-static OfxMemorySuiteV1*      gMemorySuite   = nullptr;
-static OfxProgressSuiteV1*    gProgressSuite = nullptr;
+static OfxMemorySuiteV1*      gMemorySuite    = nullptr;
+static OfxProgressSuiteV2*    gProgressSuite2 = nullptr;
+static OfxProgressSuiteV1*    gProgressSuite  = nullptr;
 static OfxImageEffectOpenGLRenderSuiteV1* gOpenGLSuite = nullptr;
 
 // Secondary process-level cache keyed by (firstFrameHash, frameStart, frameEnd)
@@ -358,9 +359,10 @@ TemporalProbeResult probeTemporalFetch(OfxImageClipHandle srcClip, int f0, int f
 }
 
 std::string formatStatusSummary(const SolvedTrajectory& solved, StabilizeMode mode, bool streaming) {
-    const char* modeName = (mode == StabilizeMode::Perspective) ? "Perspective"
-                         : (mode == StabilizeMode::Similarity)  ? "Similarity"
-                                                                : "Translation";
+    const char* modeName = (mode == StabilizeMode::Perspective)        ? "Perspective"
+                         : (mode == StabilizeMode::Similarity)         ? "Similarity"
+                         : (mode == StabilizeMode::TranslationHorizon) ? "Trans+Horizon"
+                                                                       : "Translation";
     std::ostringstream oss;
     oss << (streaming ? "Streamed " : "Analyzed ")
         << solved.totalFrames << "f | " << modeName
@@ -392,11 +394,17 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
         fEnd = fStart + 18000;
     }
 
-    bool progOpen = false;
-    if (showProgress && gProgressSuite) {
-        progOpen = (gProgressSuite->progressStart(instance, "LightFlow: Analyzing optical flow...") == kOfxStatOK);
+    bool progV2Open = false;
+    bool progV1Open = false;
+    if (showProgress && gProgressSuite2) {
+        progV2Open = (gProgressSuite2->progressStart(instance, "LightFlow: Analyzing optical flow...", "") == kOfxStatOK);
+    } else if (showProgress && gProgressSuite) {
+        progV1Open = (gProgressSuite->progressStart(instance, "LightFlow: Analyzing optical flow...") == kOfxStatOK);
     }
 
+    // Always show our built-in native progress window (Linux kdialog/zenity/yad or Windows Win32
+    // background UI thread) alongside the host progress suite, since hosts like Lightworks and
+    // Resolve often lock their main UI during instanceChanged without displaying a progress bar.
     NativeProgressDialog nativeProgress;
     if (showProgress) {
         nativeProgress.start("LightFlow Stabilizer",
@@ -438,7 +446,8 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
 
     if (decodedCount == 0) {
         nativeProgress.finish();
-        if (progOpen) gProgressSuite->progressEnd(instance);
+        if (progV2Open) gProgressSuite2->progressEnd(instance);
+        if (progV1Open) gProgressSuite->progressEnd(instance);
         return false;
     }
 
@@ -447,7 +456,12 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
         const int doneFrames = f - firstValidFrame;
         const double frac = static_cast<double>(doneFrames) / static_cast<double>(span);
 
-        if (progOpen) {
+        if (progV2Open) {
+            if (gProgressSuite2->progressUpdate(instance, frac) != kOfxStatOK) {
+                userCancelled = true;
+                break;
+            }
+        } else if (progV1Open) {
             if (gProgressSuite->progressUpdate(instance, frac) != kOfxStatOK) {
                 userCancelled = true;
                 break;
@@ -492,7 +506,10 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
     }
 
     nativeProgress.finish();
-    if (progOpen) {
+    if (progV2Open) {
+        gProgressSuite2->progressEnd(instance);
+    }
+    if (progV1Open) {
         gProgressSuite->progressEnd(instance);
     }
 
@@ -538,7 +555,7 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
 
 SolveSettings readSolveSettings(OfxParamSetHandle pSet, double time, double aspectRatio) {
     SolveSettings s;
-    s.mode          = static_cast<StabilizeMode>(std::clamp(getIntParam(pSet, kParamMode, time, 0), 0, 2));
+    s.mode          = static_cast<StabilizeMode>(std::clamp(getIntParam(pSet, kParamMode, time, 0), 0, 3));
     s.solver        = static_cast<PathSolverType>(std::clamp(getIntParam(pSet, kParamPathSolver, time, 0), 0, 1));
     s.zoomMode      = static_cast<ZoomMode>(std::clamp(getIntParam(pSet, kParamZoomMode, time, 0), 0, 2));
     s.cameraLock    = (getIntParam(pSet, kParamCameraLock, time, 0) != 0);
@@ -579,6 +596,8 @@ OfxStatus actionLoad() {
         const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxParameterSuite, 1)));
     gMemorySuite = reinterpret_cast<OfxMemorySuiteV1*>(
         const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxMemorySuite, 1)));
+    gProgressSuite2 = reinterpret_cast<OfxProgressSuiteV2*>(
+        const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxProgressSuite, 2)));
     gProgressSuite = reinterpret_cast<OfxProgressSuiteV1*>(
         const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxProgressSuite, 1)));
     gOpenGLSuite = reinterpret_cast<OfxImageEffectOpenGLRenderSuiteV1*>(
@@ -687,10 +706,11 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Mode");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Perspective (Pan/Tilt/Roll/Zoom/Keystone), Similarity (Pan/Tilt/Roll/Zoom), or Translation (Pan/Tilt)");
+        "Perspective (8-DOF), Similarity (4-DOF), Translation (X/Y), or Translation + Horizon (Rigid X/Y + Roll Lock, no zoom/perspective wobble)");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Perspective");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Similarity");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Translation");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Translation + Horizon");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 

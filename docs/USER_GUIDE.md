@@ -76,7 +76,7 @@ What `install.sh` does:
 
 | Control | Default | What It Does |
 | :--- | :---: | :--- |
-| **Mode** | `Perspective` | **Perspective (8-DOF):** Removes pan, tilt, roll, zoom, and perspective/keystone wobble. Best all-rounder.<br>**Similarity (4-DOF):** Removes pan, tilt, roll, and zoom only. Use if strong foreground/background parallax causes slight perspective warping.<br>**Translation (2-DOF):** Removes X/Y jitter only (roll-decoupled). Safest for chaotic scenes or heavy foreground motion. |
+| **Mode** | `Perspective` | **Perspective (8-DOF):** Removes pan, tilt, roll, zoom, and perspective/keystone wobble. Best all-rounder.<br>**Similarity (4-DOF):** Removes pan, tilt, roll, and zoom only. Use if strong foreground/background parallax causes slight perspective warping.<br>**Translation + Horizon (3-DOF Rigid):** Removes X/Y shake and actively steadies horizon & vertical roll (Z-axis rotation) with **no zoom pumping and no perspective wobble**. Ideal for architecture, landscapes, and gimbal-like walking shots.<br>**Translation (2-DOF):** Removes X/Y jitter only (roll-decoupled). Safest for chaotic scenes or heavy foreground motion. |
 | **Camera Lock** | `Off` | Locks the shot to a stationary tripod-like view anchored at the **midpoint** of the clip (minimizing zoom). Best for handheld static shots, interviews, or telephoto locks. |
 | **Zoom** | `Auto (Fixed Clip)` | **Auto (Fixed Clip):** Applies the exact minimum constant zoom needed across the clip so no black borders ever appear and framing never breathes.<br>**Auto (Dynamic):** Gently zooms in only around shaky moments and relaxes back to `1.0x` native pixels during calm sections.<br>**Off (Manual Only):** Disables auto-zoom so you can reframe manually or use Edge Fill. |
 | **Cropping Ratio** | `0.50` | Controls your maximum zoom/quality budget.<br>• **Higher (`0.70–0.90`):** Preserves more of the original frame (less zoom, sharper image) by gently dampening stabilization on extreme bumps.<br>• **Lower (`0.10–0.40`):** Allows stronger crop/zoom (up to 40–50%) for heavily shaken footage. |
@@ -109,8 +109,8 @@ What `install.sh` does:
   `Center Subject Mask: 0.35–0.50` → click **Stabilize** → `Mode: Similarity` or `Translation` · `Smooth: 0.35`
 - **Maximum Sharpness on Mostly Calm Clip with One Brief Bump:**
   `Zoom: Auto (Dynamic)` · `Cropping Ratio: 0.70` · `Resampling Quality: Lanczos-4`
-- **Strong Foreground Parallax (Walking Past Trees/Pillars Close to Lens):**
-  Switch `Mode` from `Perspective` to **`Similarity`** (or `Translation`) — instant, no re-analysis!
+- **Strong Foreground Parallax / Architecture / Level Horizon (No Perspective Wobble):**
+  Switch `Mode` to **`Translation + Horizon`** — removes X/Y jitter and keeps the horizon & vertical lines locked steady with zero zoom pumping or keystone warping (instant switch, no re-analysis!).
 
 ---
 

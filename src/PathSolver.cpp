@@ -325,11 +325,13 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
     result.avgInlierRatio = (inlierN > 0) ? (inlierSum / inlierN) : 1.0;
 
     // Active DOF count per mode:
-    // Translation: 2 (tx, ty)
-    // Similarity:  4 (tx, ty, rot, logScale)
-    // Perspective: 8 (tx, ty, rot, logScale, aspect, shear, px, py)
-    const int activeDofs = (settings.mode == StabilizeMode::Translation) ? 2
-                         : (settings.mode == StabilizeMode::Similarity)  ? 4
+    // Translation:        2 (tx, ty)
+    // TranslationHorizon: 3 (tx, ty, Z-axis horizon roll — strictly rigid, zero scale/perspective)
+    // Similarity:         4 (tx, ty, rot, logScale)
+    // Perspective:        8 (tx, ty, rot, logScale, aspect, shear, px, py)
+    const int activeDofs = (settings.mode == StabilizeMode::Translation)        ? 2
+                         : (settings.mode == StabilizeMode::TranslationHorizon) ? 3
+                         : (settings.mode == StabilizeMode::Similarity)         ? 4
                          : 8;
 
     // Natural per-channel scale factors for L1 IRLS Charbonnier epsilon & weights
@@ -378,10 +380,17 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
             }
         } else {
             for (int c = 0; c < activeDofs; ++c) {
+                // In Translation + Horizon mode, give the Z-axis roll channel (c == 2) firmer
+                // horizon-locking smoothing so the horizon and vertical lines stay level and steady
+                // without affecting X/Y pan responsiveness.
+                double chanSmooth = smooth;
+                if (settings.mode == StabilizeMode::TranslationHorizon && c == 2) {
+                    chanSmooth = std::min(1.0, smooth * 1.35 + 0.25);
+                }
                 if (settings.solver == PathSolverType::CinematicL1) {
-                    smoothTraj[c] = smoothChannelL1IRLS(rawTraj[c], smooth, kChannelEpsScale[c]);
+                    smoothTraj[c] = smoothChannelL1IRLS(rawTraj[c], chanSmooth, kChannelEpsScale[c]);
                 } else {
-                    smoothTraj[c] = smoothChannelGaussian(rawTraj[c], smooth);
+                    smoothTraj[c] = smoothChannelGaussian(rawTraj[c], chanSmooth);
                 }
             }
         }

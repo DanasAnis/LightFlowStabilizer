@@ -1,16 +1,21 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace lfstab {
 
-// Cross-desktop native Linux progress dialog (KDE kdialog, GNOME/GTK zenity, or yad)
-// with live percentage, frame counter, ETA, and Cancel button support.
-// Gracefully becomes a no-op on headless environments or non-Linux platforms.
+// Cross-platform native progress dialog with live percentage, frame counter, ETA, and Cancel button.
+// - Linux:   KDE kdialog (D-Bus), GNOME/GTK zenity, or yad
+// - Windows: Built-in Win32 progress window running on its own responsive UI thread
+// - macOS:   Built-in Cocoa NSPanel + NSProgressIndicator (ProgressUI_mac.mm)
+// Gracefully becomes a no-op in headless sessions or when LIGHTFLOW_NO_GUI_PROGRESS=1.
 class NativeProgressDialog {
 public:
-    NativeProgressDialog() = default;
+    NativeProgressDialog();
     ~NativeProgressDialog();
 
     NativeProgressDialog(const NativeProgressDialog&) = delete;
@@ -28,17 +33,27 @@ private:
         None,
         Zenity,
         Yad,
-        KDialog
+        KDialog,
+        Win32,
+        MacOS
     };
 
     Backend backend_{Backend::None};
     int stdinFd_{-1};
     int childPid_{-1};
 
-    // kdialog D-Bus state
+    // Linux kdialog D-Bus state
     std::string kdialogService_;
     std::string kdialogPath_;
-    std::string dbusTool_; // "qdbus6", "qdbus", or "gdbus"
+    std::string dbusTool_;
+
+#ifdef _WIN32
+    struct Win32State;
+    std::unique_ptr<Win32State> win32_;
+#endif
+#ifdef __APPLE__
+    void* macHandle_{nullptr};
+#endif
 
     int lastPct_{-1};
     std::chrono::steady_clock::time_point lastUpdateTime_{};
