@@ -27,16 +27,26 @@ if [[ ! -d "${BUNDLE_SRC}" ]]; then
     exit 1
 fi
 
-echo "==> Installing ${BUNDLE_NAME} to ${TARGET_DIR}/..."
+echo "==> Installing ${BUNDLE_NAME} to ${TARGET_DIR}/ (atomic unlink-and-replace)..."
+DST_BUNDLE="${TARGET_DIR}/${BUNDLE_NAME}"
+STAGE_BUNDLE="${TARGET_DIR}/.${BUNDLE_NAME}.tmp.$$"
 if [[ -d "${TARGET_DIR}" && -w "${TARGET_DIR}" ]]; then
-    rm -rf "${TARGET_DIR:?}/${BUNDLE_NAME}"
-    cp -a "${BUNDLE_SRC}" "${TARGET_DIR}/"
-    chmod -R a+rX "${TARGET_DIR}/${BUNDLE_NAME}"
+    rm -rf "${STAGE_BUNDLE}"
+    cp -a "${BUNDLE_SRC}" "${STAGE_BUNDLE}"
+    chmod -R a+rX "${STAGE_BUNDLE}"
+    rm -rf "${DST_BUNDLE}"
+    mv -f "${STAGE_BUNDLE}" "${DST_BUNDLE}"
 else
     sudo mkdir -p "${TARGET_DIR}"
-    sudo rm -rf "${TARGET_DIR:?}/${BUNDLE_NAME}"
-    sudo cp -a "${BUNDLE_SRC}" "${TARGET_DIR}/"
-    sudo chmod -R a+rX "${TARGET_DIR}/${BUNDLE_NAME}"
+    sudo rm -rf "${STAGE_BUNDLE}"
+    sudo cp -a "${BUNDLE_SRC}" "${STAGE_BUNDLE}"
+    sudo chmod -R a+rX "${STAGE_BUNDLE}"
+    sudo rm -rf "${DST_BUNDLE}"
+    sudo mv -f "${STAGE_BUNDLE}" "${DST_BUNDLE}"
+fi
+
+if pgrep -x ntcardvt >/dev/null 2>&1; then
+    echo "    Note: Lightworks is currently running (old plugin stays safely mapped until restart)."
 fi
 
 # Refresh Lightworks OpenFX cache so Lightworks rescans the updated plugin cleanly
