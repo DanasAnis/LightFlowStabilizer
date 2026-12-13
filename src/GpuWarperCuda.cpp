@@ -557,8 +557,10 @@ bool GpuWarperCuda::isAvailable() const {
 }
 
 GpuWarperCuda& sharedCudaWarper() {
-    static GpuWarperCuda instance;
-    return instance;
+    // Intentionally immortal singleton: prevents CUDA primary-context teardown races/deadlocks
+    // when the NLE host unloads shared libraries alongside OpenGL/Vulkan/WebGPU plugins.
+    static GpuWarperCuda* instance = new GpuWarperCuda();
+    return *instance;
 }
 
 } // namespace lfstab

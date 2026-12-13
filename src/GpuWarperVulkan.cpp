@@ -757,10 +757,8 @@ struct GpuWarperVulkan::Impl {
         pipeline = VK_NULL_HANDLE;
         descPool = VK_NULL_HANDLE;
         descSet = VK_NULL_HANDLE;
-        if (vkLib) {
-            dlclose(vkLib);
-            vkLib = nullptr;
-        }
+        // Intentionally do NOT dlclose(vkLib): another plugin (e.g. WebGPU/Dawn) or the NLE host
+        // may share the Vulkan ICD in the same process.
     }
 };
 
@@ -805,8 +803,10 @@ bool GpuWarperVulkan::isAvailable() const {
 }
 
 GpuWarperVulkan& sharedVulkanWarper() {
-    static GpuWarperVulkan instance;
-    return instance;
+    // Intentionally immortal singleton: avoids Vulkan/NVIDIA driver teardown deadlocks/crashes
+    // when coexisting with WebGPU/Dawn or OpenGL plugins during NLE host shutdown/unload.
+    static GpuWarperVulkan* instance = new GpuWarperVulkan();
+    return *instance;
 }
 
 } // namespace lfstab

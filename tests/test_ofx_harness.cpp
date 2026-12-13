@@ -64,6 +64,7 @@ struct OfxImageClipStruct {
 struct HostImage {
     cv::Mat ownedMat; // kept alive until clipReleaseImage
     OfxPropertySetStruct props;
+    bool isSource{false};
 };
 
 struct OfxImageEffectStruct {
@@ -78,6 +79,9 @@ struct MockHostState {
     bool useNegativeRowBytes{false};
     bool forbidClipGetImageOutsideRender{false};
     bool inRenderAction{false};
+    int activeSourceImages{0};
+    int maxConcurrentSourceImages{0};
+    int totalSourceFetches{0};
     cv::Mat currentDst;
     int progressUpdates{0};
 };
@@ -290,6 +294,12 @@ static OfxStatus clipGetImage(OfxImageClipHandle c, OfxTime time, const OfxRectD
             delete hi;
             return kOfxStatFailed;
         }
+        hi->isSource = true;
+        gSim.activeSourceImages++;
+        gSim.totalSourceFetches++;
+        if (gSim.activeSourceImages > gSim.maxConcurrentSourceImages) {
+            gSim.maxConcurrentSourceImages = gSim.activeSourceImages;
+        }
         hi->ownedMat = gSim.srcFrames[idx];
         matPtr = &hi->ownedMat;
     }
@@ -316,7 +326,11 @@ static OfxStatus clipGetImage(OfxImageClipHandle c, OfxTime time, const OfxRectD
 static OfxStatus clipReleaseImage(OfxPropertySetHandle imgHandle) {
     void* ptr = nullptr;
     if (propGetPointer(imgHandle, "__hostImagePtr", 0, &ptr) == kOfxStatOK && ptr) {
-        delete static_cast<HostImage*>(ptr);
+        auto* hi = static_cast<HostImage*>(ptr);
+        if (hi->isSource && gSim.activeSourceImages > 0) {
+            gSim.activeSourceImages--;
+        }
+        delete hi;
     }
     return kOfxStatOK;
 }
@@ -782,10 +796,33 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     {
         instA->paramSet.params["mode"]->intVal = 0; // Perspective
-        instA->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
+        instA->paramSet.params["resampleQuality"]->intVal = 1; // Always Lanczos-4
         cv::Mat outLanczos = renderOne(*instA, 25);
-        instA->paramSet.params["resampleQuality"]->intVal = 2; // Bilinear
+        instA->paramSet.params["resampleQuality"]->intVal = 3; // Always Bilinear
         cv::Mat outLinear = renderOne(*instA, 25);
+
+        // Also verify Auto (0) switches cleanly between Interactive Preview (Bilinear) and Export (Lanczos-4)!
+        instA->paramSet.params["resampleQuality"]->intVal = 0; // Auto
+        OfxPropertySetStruct seqInterArgs, seqExportArgs;
+        propSetInt(&seqInterArgs, kOfxPropIsInteractive, 0, 1);
+        propSetInt(&seqExportArgs, kOfxPropIsInteractive, 0, 0);
+
+        plug->mainEntry(kOfxImageEffectActionBeginSequenceRender, instA.get(), &seqInterArgs, nullptr);
+        cv::Mat outAutoPreview = renderOne(*instA, 25);
+        plug->mainEntry(kOfxImageEffectActionEndSequenceRender, instA.get(), &seqInterArgs, nullptr);
+
+        plug->mainEntry(kOfxImageEffectActionBeginSequenceRender, instA.get(), &seqExportArgs, nullptr);
+        cv::Mat outAutoExport = renderOne(*instA, 25);
+        plug->mainEntry(kOfxImageEffectActionEndSequenceRender, instA.get(), &seqExportArgs, nullptr);
+
+        cv::Mat dPrev, dExp;
+        cv::absdiff(outAutoPreview, outLinear, dPrev);
+        cv::absdiff(outAutoExport, outLanczos, dExp);
+        if (cv::mean(dPrev)[0] > 1e-4 || cv::mean(dExp)[0] > 1e-4) {
+            std::cerr << "FAIL [Test 2a-auto]: Auto quality did not match Bilinear on Preview / Lanczos-4 on Export!\n";
+            return 1;
+        }
+        std::cout << "[PASS] Test 2a-auto: Auto Quality uses Fast Bilinear on Preview and Lanczos-4 on Export\n";
 
         double sharpLanczos = computeSharpnessMetric(outLanczos);
         double sharpLinear = computeSharpnessMetric(outLinear);
@@ -992,7 +1029,7 @@ int main(int argc, char** argv) {
 
             // 1. CUDA GPU (Multi-stream pinned async)
             instB->paramSet.params["accelMode"]->intVal = 1; // CUDA GPU
-            instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
+            instB->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
             cv::Mat cudaOut = renderOne(*instB, 4); // warm up
             auto tCu0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
@@ -1001,7 +1038,7 @@ int main(int argc, char** argv) {
 
             // 2. Vulkan GPU (Cross-vendor NVIDIA/AMD/Intel)
             instB->paramSet.params["accelMode"]->intVal = 2; // Vulkan GPU
-            instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
+            instB->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
             cv::Mat vkOut = renderOne(*instB, 4); // warm up
             auto tVk0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
@@ -1010,7 +1047,7 @@ int main(int argc, char** argv) {
 
             // 3. Fast Multi-Core SIMD CPU
             instB->paramSet.params["accelMode"]->intVal = 3; // CPU
-            instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
+            instB->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
             cv::Mat cpuOut = renderOne(*instB, 4);
             auto tCpu0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
@@ -1024,7 +1061,7 @@ int main(int argc, char** argv) {
             double meanCuCpu = cv::mean(dCuCpu)[0];
             double meanVkCpu = cv::mean(dVkCpu)[0];
 
-            instB->paramSet.params["resampleQuality"]->intVal = 2; // Bilinear
+            instB->paramSet.params["resampleQuality"]->intVal = 3; // Bilinear (Fast Preview)
             auto tLin0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
             auto tLin1 = std::chrono::steady_clock::now();
@@ -1048,6 +1085,33 @@ int main(int argc, char** argv) {
         benchRes(1920, 1080, "1080p");
         benchRes(3840, 2160, "4K UHD");
         std::cout << "[PASS] Test 6: 1080p & 4K CUDA/Vulkan/CPU benchmark + 3-way parity verified\n";
+    }
+
+    // ------------------------------------------------------------------------
+    // TEST 7: Upstream OFX Chaining Safety (ZERO nested clipGetImage calls!)
+    // Ensures an unanalyzed instance on a clip chained with another OFX plugin
+    // (like Kinema Look) never makes nested/recursive clipGetImage(f0) calls!
+    // ------------------------------------------------------------------------
+    {
+        gSim.srcFrames = generateShakyClip32f(640, 360, 30, true, false, false, false);
+        auto instU = makeInstance();
+        gSim.maxConcurrentSourceImages = 0;
+        gSim.totalSourceFetches = 0;
+
+        // Render an unanalyzed clip at playhead frame 17 (!= f0)
+        cv::Mat outU = renderOne(*instU, 17);
+        if (gSim.maxConcurrentSourceImages > 1 || gSim.totalSourceFetches != 1) {
+            std::cerr << "FAIL [Test 7]: Unanalyzed render triggered extra/nested source fetches! "
+                      << "maxConcurrent=" << gSim.maxConcurrentSourceImages
+                      << " totalFetches=" << gSim.totalSourceFetches << "\n";
+            return 1;
+        }
+        if (gSim.activeSourceImages != 0) {
+            std::cerr << "FAIL [Test 7]: Leaked unreleased source image handle!\n";
+            return 1;
+        }
+        std::cout << "[PASS] Test 7: Upstream OFX chaining safety (0 nested fetches, 1 exact fetch on unanalyzed playhead)\n";
+        plug->mainEntry(kOfxActionDestroyInstance, instU.get(), nullptr, nullptr);
     }
 
     plug->mainEntry(kOfxActionDestroyInstance, instA.get(), nullptr, nullptr);

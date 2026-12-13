@@ -24,7 +24,7 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
   - **Automatic Scene Cut Detection:** Splits trajectories cleanly at hard cuts so neighboring shots never affect each other.
 - **Original Video Quality Preservation**
   - **Native 32-bit Float (HDR/Log), 16-bit, and 8-bit Processing:** Optical flow runs on a CLAHE-enhanced luma proxy while final warping operates directly on full-resolution, full-bit-depth host frames without clamping HDR highlights (`> 1.0`).
-  - **Lanczos-4 / Bicubic / Bilinear Resampling:** Defaults to **Lanczos-4** with a non-negative float ringing guard to keep original sharpness and micro-contrast.
+  - **Smart Auto Quality (`Fast Preview / Lanczos-4 Export`):** Automatically uses an ultra-fast direct multi-core Bilinear warper during interactive timeline editing/playback, and switches to full **Lanczos-4** (with a non-negative float ringing guard) on final Export unless overridden.
   - **Exact Analytical Auto-Zoom & Cropping Ratio:** Computes the exact minimum zoom across all four projected corners so black borders never appear, while **Cropping Ratio** smoothly dampens isolated extreme jolts so one bad bump never ruins sharpness across the whole clip.
   - **Bit-Exact Passthrough:** Untouched or identity frames copy byte-for-byte with zero generational loss.
 - **Multi-Tier Cross-Vendor GPU Acceleration + Fast CPU Fallback**

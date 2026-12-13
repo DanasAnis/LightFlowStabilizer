@@ -100,6 +100,7 @@ struct SharedCacheKeyHash {
 
 static std::mutex gSharedCacheMutex;
 static std::unordered_map<SharedCacheKey, TrajectoryBlob, SharedCacheKeyHash> gSharedCache;
+static uint64_t gSharedCacheGen = 0;
 
 struct SolveCacheKey {
     uint64_t trajectoryVersion{0};
@@ -137,6 +138,7 @@ struct PluginInstanceData {
     bool hasMotion{false};
     bool dirtyMotionParam{false};
     bool pendingRenderAnalysis{false};
+    uint64_t checkedCacheGen{0};
 
     // Streaming fallback (if a host refuses random temporal clipGetImage)
     bool streamingMode{false};
@@ -154,6 +156,11 @@ struct PluginInstanceData {
     int analyzedEnd{0};
     std::string statusText{"Not analyzed - Click Stabilize"};
     std::string lastBackend{"CPU"};
+
+    // Sequence render state (used by Auto Quality to pick Fast Bilinear during interactive
+    // playback/scrubbing and Highest Quality Lanczos-4 during Export/final renders!)
+    bool inSequenceRender{false};
+    bool sequenceInteractive{true};
 
     // Zero-copy OpenFX OpenGL GPU warper (bound to host GL context)
     GpuWarperGL glWarper;
@@ -540,6 +547,7 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
             gSharedCache.clear();
         }
         gSharedCache[{firstValidFrame, fEnd, anchorHash}] = inst->blob;
+        ++gSharedCacheGen;
     }
 
     if (allowSetParams) {
@@ -580,6 +588,79 @@ SolveCacheKey makeSolveKey(uint64_t trajVer, const SolveSettings& s) {
     k.manualZoomMilli   = static_cast<int>(std::llround(s.manualZoomPct * 1000.0));
     k.aspectMilli       = static_cast<int>(std::llround(s.aspectRatio * 1000.0));
     return k;
+}
+
+// Resolve effective resampling quality from user selection + OpenFX 1.4 interactive/export state.
+// Choice 0 = Auto (Fast Bilinear during interactive editing/playback, Lanczos-4 on Export)
+// Choice 1 = Lanczos-4 (Always Highest Quality)
+// Choice 2 = Bicubic (Always Balanced)
+// Choice 3 = Bilinear (Always Fastest)
+ResampleQuality resolveEffectiveQuality(OfxImageEffectHandle instance,
+                                        PluginInstanceData* inst,
+                                        OfxPropertySetHandle inArgs,
+                                        OfxParamSetHandle pSet,
+                                        double time,
+                                        bool* outIsAutoPreview = nullptr) {
+    if (outIsAutoPreview) *outIsAutoPreview = false;
+    const int qChoice = std::clamp(getIntParam(pSet, kParamResampleQual, time, 0), 0, 3);
+    if (qChoice == 1) return ResampleQuality::Lanczos4;
+    if (qChoice == 2) return ResampleQuality::Bicubic;
+    if (qChoice == 3) return ResampleQuality::Bilinear;
+
+    // Auto mode (0): detect Interactive Preview vs Export / Final Render
+    int draftQuality = 0;
+    if (inArgs && gPropSuite->propGetInt(inArgs, kOfxImageEffectPropRenderQualityDraft, 0, &draftQuality) == kOfxStatOK &&
+        draftQuality != 0) {
+        if (outIsAutoPreview) *outIsAutoPreview = true;
+        return ResampleQuality::Bilinear;
+    }
+
+    int interactiveStatus = 0;
+    if (inArgs && gPropSuite->propGetInt(inArgs, kOfxImageEffectPropInteractiveRenderStatus, 0, &interactiveStatus) == kOfxStatOK &&
+        interactiveStatus != 0) {
+        if (outIsAutoPreview) *outIsAutoPreview = true;
+        return ResampleQuality::Bilinear;
+    }
+
+    double renderScale[2] = {1.0, 1.0};
+    if (inArgs && gPropSuite->propGetDoubleN(inArgs, kOfxImageEffectPropRenderScale, 2, renderScale) == kOfxStatOK) {
+        if (renderScale[0] < 0.99 || renderScale[1] < 0.99) {
+            if (outIsAutoPreview) *outIsAutoPreview = true;
+            return ResampleQuality::Bilinear;
+        }
+    }
+
+    bool inSeq = false;
+    bool seqInter = true;
+    if (inst) {
+        std::lock_guard<std::mutex> lk(inst->mtx);
+        inSeq = inst->inSequenceRender;
+        seqInter = inst->sequenceInteractive;
+    }
+    if (inSeq) {
+        if (!seqInter) {
+            // Non-interactive sequence render = Export -> ALWAYS highest quality Lanczos-4!
+            return ResampleQuality::Lanczos4;
+        }
+        if (outIsAutoPreview) *outIsAutoPreview = true;
+        return ResampleQuality::Bilinear;
+    }
+
+    // Check effect instance interactive flag (hosts mark export clones with IsInteractive = 0)
+    OfxPropertySetHandle effProps = nullptr;
+    if (instance && gEffectSuite->getPropertySet(instance, &effProps) == kOfxStatOK && effProps) {
+        int instInter = 0;
+        if (gPropSuite->propGetInt(effProps, kOfxPropIsInteractive, 0, &instInter) == kOfxStatOK) {
+            if (instInter != 0) {
+                if (outIsAutoPreview) *outIsAutoPreview = true;
+                return ResampleQuality::Bilinear;
+            }
+            return ResampleQuality::Lanczos4;
+        }
+    }
+
+    // Safe default if host does not report any interactive/export state: full Lanczos-4 quality!
+    return ResampleQuality::Lanczos4;
 }
 
 // ============================================================================
@@ -752,10 +833,11 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamResampleQual, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Resampling Quality");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Lanczos-4 preserves maximum sharpness; Bicubic avoids ringing on sharp graphics; Bilinear is fastest");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Lanczos-4 (Highest Quality)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Bicubic (Balanced)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Bilinear (Fast Preview)");
+        "Auto uses ultra-fast Bilinear during timeline playback/editing and automatically switches to full Lanczos-4 on Export");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (Fast Preview / Lanczos-4 Export)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Lanczos-4 (Always Highest Quality)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Bicubic (Always Balanced)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Bilinear (Always Fastest)");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
@@ -982,6 +1064,11 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
     }
 
     if (std::strcmp(paramName, kParamResetBtn) == 0) {
+        uint64_t curGen = 0;
+        {
+            std::lock_guard<std::mutex> gLk(gSharedCacheMutex);
+            curGen = gSharedCacheGen;
+        }
         {
             std::lock_guard<std::mutex> lk(inst->mtx);
             inst->blob.steps.clear();
@@ -991,6 +1078,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
             inst->hasSolved = false;
             inst->dirtyMotionParam = false;
             inst->pendingRenderAnalysis = false;
+            inst->checkedCacheGen = curGen;
             inst->streamingMode = false;
             inst->lastStreamFrame = -999999;
             inst->lastStreamGray.release();
@@ -1190,7 +1278,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                         const double aspect = static_cast<double>(dstW) / static_cast<double>(std::max(1, dstH));
                         SolveSettings ss = readSolveSettings(pSet, time, aspect);
                         WarpRenderOptions warpOpts;
-                        warpOpts.quality   = static_cast<ResampleQuality>(std::clamp(getIntParam(pSet, kParamResampleQual, time, 0), 0, 2));
+                        warpOpts.quality   = resolveEffectiveQuality(instance, inst, inArgs, pSet, time);
                         warpOpts.accelMode = accelMode;
                         warpOpts.edgeFill  = (ss.zoomMode != ZoomMode::Off)
                                                  ? EdgeFillMode::Replicate
@@ -1260,7 +1348,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
                     SolveSettings ss = readSolveSettings(pSet, time, aspect);
                     WarpRenderOptions warpOpts;
-                    warpOpts.quality     = static_cast<ResampleQuality>(std::clamp(getIntParam(pSet, kParamResampleQual, time, 0), 0, 2));
+                    warpOpts.quality     = resolveEffectiveQuality(instance, inst, inArgs, pSet, time);
                     warpOpts.accelMode   = accelMode;
                     warpOpts.edgeFill    = (ss.zoomMode != ZoomMode::Off)
                                                ? EdgeFillMode::Replicate
@@ -1315,36 +1403,55 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
     const double aspect = static_cast<double>(srcView.width) / static_cast<double>(std::max(1, srcView.height));
 
-    // 4. Process-level cache recovery for Export clones if motionData wasn't persisted during render()
+    // 4. Safe process-level cache recovery for Export clones (ONLY when rendering f0 itself, using
+    //    the already-fetched srcView — NEVER calls clipGetImage for another frame inside render(),
+    //    guaranteeing zero deadlocks when chained with upstream OFX plugins like Kinema!).
     {
         bool needRecover = false;
+        uint64_t lastCheckedGen = 0;
         {
             std::lock_guard<std::mutex> lk(inst->mtx);
             needRecover = (!inst->hasMotion && !inst->streamingMode);
+            lastCheckedGen = inst->checkedCacheGen;
         }
         if (needRecover) {
-            int f0 = 0, f1 = 0;
-            if (queryClipFrameRange(srcClip, time, f0, f1)) {
-                OfxPropertySetHandle img0 = nullptr;
-                uint64_t h0 = 0;
-                if (frameIdx == f0) {
-                    h0 = MotionTracker::computeProxyHash(MotionTracker::buildLumaProxy(srcView, 960));
-                } else if (gEffectSuite->clipGetImage(srcClip, static_cast<double>(f0), nullptr, &img0) == kOfxStatOK && img0) {
-                    ImageView v0 = wrapOfxImage(img0);
-                    if (v0.valid) {
-                        h0 = MotionTracker::computeProxyHash(MotionTracker::buildLumaProxy(v0, 960));
+            uint64_t curGen = 0;
+            bool hasCacheEntries = false;
+            {
+                std::lock_guard<std::mutex> gLk(gSharedCacheMutex);
+                curGen = gSharedCacheGen;
+                hasCacheEntries = !gSharedCache.empty();
+            }
+            if (hasCacheEntries && curGen != lastCheckedGen) {
+                int f0 = 0, f1 = 0;
+                if (queryClipFrameRange(srcClip, time, f0, f1) && frameIdx == f0) {
+                    bool hasRangeMatch = false;
+                    {
+                        std::lock_guard<std::mutex> gLk(gSharedCacheMutex);
+                        for (const auto& kv : gSharedCache) {
+                            if (kv.first.fStart == f0 && kv.first.fEnd == f1) {
+                                hasRangeMatch = true;
+                                break;
+                            }
+                        }
                     }
-                    gEffectSuite->clipReleaseImage(img0);
-                }
-                if (h0 != 0) {
-                    std::lock_guard<std::mutex> gLk(gSharedCacheMutex);
-                    auto it = gSharedCache.find({f0, f1, h0});
-                    if (it != gSharedCache.end()) {
+                    if (hasRangeMatch) {
+                        const uint64_t h0 = MotionTracker::computeProxyHash(MotionTracker::buildLumaProxy(srcView, 960));
+                        if (h0 != 0) {
+                            std::lock_guard<std::mutex> gLk(gSharedCacheMutex);
+                            auto it = gSharedCache.find({f0, f1, h0});
+                            if (it != gSharedCache.end()) {
+                                std::lock_guard<std::mutex> lk(inst->mtx);
+                                inst->blob = it->second;
+                                inst->trajectoryVersion++;
+                                inst->hasMotion = true;
+                                inst->hasSolved = false;
+                            }
+                        }
+                    }
+                    {
                         std::lock_guard<std::mutex> lk(inst->mtx);
-                        inst->blob = it->second;
-                        inst->trajectoryVersion++;
-                        inst->hasMotion = true;
-                        inst->hasSolved = false;
+                        inst->checkedCacheGen = curGen;
                     }
                 }
             }
@@ -1390,8 +1497,9 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
     // 6. Read rendering parameters
     SolveSettings ss = readSolveSettings(pSet, time, aspect);
+    bool isAutoPreview = false;
     WarpRenderOptions warpOpts;
-    warpOpts.quality     = static_cast<ResampleQuality>(std::clamp(getIntParam(pSet, kParamResampleQual, time, 0), 0, 2));
+    warpOpts.quality     = resolveEffectiveQuality(instance, inst, inArgs, pSet, time, &isAutoPreview);
     warpOpts.accelMode   = accelMode;
     // When Auto-Zoom guarantees full-frame containment, use Replicate for the outer Lanczos-4 filter taps
     // so black border zeros never bleed into the outermost 1-2 edge pixels.
@@ -1469,6 +1577,11 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
             if (!prevBackend.empty()) {
                 oss << " | " << prevBackend;
             }
+            if (isAutoPreview) {
+                oss << " [Preview]";
+            } else if (getIntParam(pSet, kParamResampleQual, time, 0) == 0) {
+                oss << " [Export HQ]";
+            }
             if (solvedFrame.dampingAlpha < 0.99) {
                 oss << " [CropClamp " << static_cast<int>(std::round(solvedFrame.dampingAlpha * 100.0)) << "%]";
             }
@@ -1483,6 +1596,27 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
     gEffectSuite->clipReleaseImage(srcImg);
     gEffectSuite->clipReleaseImage(dstImg);
+    return kOfxStatOK;
+}
+
+OfxStatus actionBeginSequenceRender(OfxImageEffectHandle instance, OfxPropertySetHandle inArgs) {
+    PluginInstanceData* inst = getInstanceData(instance);
+    if (!inst) return kOfxStatReplyDefault;
+    int interactive = 1;
+    if (inArgs) {
+        gPropSuite->propGetInt(inArgs, kOfxPropIsInteractive, 0, &interactive);
+    }
+    std::lock_guard<std::mutex> lk(inst->mtx);
+    inst->inSequenceRender = true;
+    inst->sequenceInteractive = (interactive != 0);
+    return kOfxStatOK;
+}
+
+OfxStatus actionEndSequenceRender(OfxImageEffectHandle instance, OfxPropertySetHandle /*inArgs*/) {
+    PluginInstanceData* inst = getInstanceData(instance);
+    if (!inst) return kOfxStatReplyDefault;
+    std::lock_guard<std::mutex> lk(inst->mtx);
+    inst->inSequenceRender = false;
     return kOfxStatOK;
 }
 
@@ -1515,6 +1649,8 @@ OfxStatus mainEntry(const char* action,
         if (std::strcmp(action, kOfxActionInstanceChanged) == 0) return actionInstanceChanged(effect, inArgs, outArgs);
         if (std::strcmp(action, kOfxImageEffectActionGetRegionsOfInterest) == 0) return actionGetRegionsOfInterest(effect, inArgs, outArgs);
         if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0) return actionGetFramesNeeded(effect, inArgs, outArgs);
+        if (std::strcmp(action, kOfxImageEffectActionBeginSequenceRender) == 0) return actionBeginSequenceRender(effect, inArgs);
+        if (std::strcmp(action, kOfxImageEffectActionEndSequenceRender) == 0) return actionEndSequenceRender(effect, inArgs);
         if (std::strcmp(action, kOfxActionOpenGLContextAttached) == 0) return actionOpenGLContextAttached(effect);
         if (std::strcmp(action, kOfxActionOpenGLContextDetached) == 0) return actionOpenGLContextDetached(effect);
         if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return actionRender(effect, inArgs, outArgs);

@@ -88,7 +88,7 @@ What `install.sh` does:
 | Control | Default | What It Does |
 | :--- | :---: | :--- |
 | **Path Solver** | `Cinematic L1` | **Cinematic L1 (Optimal Path):** Produces steady holds, linear pans, and natural ease-in/out.<br>**Zero-Phase Gaussian:** Classic smooth low-pass filter; helpful for fast erratic sports/action. |
-| **Resampling Quality** | `Lanczos-4` | **Lanczos-4 (Highest Quality):** Sharpest output, preserves fine texture and micro-contrast.<br>**Bicubic (Balanced):** Smooth with minimal ringing on hard graphics/text.<br>**Bilinear (Fast Preview):** Fastest playback during editing; switch back to Lanczos-4 before final export. |
+| **Resampling Quality** | `Auto (Fast Preview / Lanczos-4 Export)` | **Auto (Recommended):** Automatically uses ultra-fast multi-core Bilinear for smooth timeline playback/scrubbing, and switches to full **Lanczos-4** during Export.<br>**Lanczos-4 (Always Highest Quality):** Sharpest output for both preview and export.<br>**Bicubic (Always Balanced):** Smooth with minimal ringing on hard graphics/text.<br>**Bilinear (Always Fastest):** Fastest mode for both preview and export. |
 | **GPU / Acceleration** | `Auto` | **Auto (CUDA / OpenGL / Vulkan):** Automatically uses zero-copy OpenFX CUDA/OpenGL if provided by the host, otherwise 4-stream pinned CUDA (NVIDIA) → Vulkan Compute (AMD/Intel/NVIDIA) → Fast Multi-Core CPU.<br>You can also force **CUDA GPU**, **Vulkan GPU**, or **CPU (Fast Multi-Core)** for testing. |
 | **Manual Zoom (%)** | `0.0%` | Extra zoom percentage stacked on top of Auto-Zoom (or standalone when Zoom is `Off`). Keyframable. |
 | **Edge Fill (Zoom Off)** | `Black` | Border fill mode (`Black`, `Mirror (Reflect)`, or `Replicate`) used only when **Zoom** is set to `Off`. |
@@ -117,7 +117,7 @@ What `install.sh` does:
 ## 5. Performance & 4K Export Tips
 
 - **GPU Usage:** Enable **Show Diagnostics Overlay** briefly to verify which backend is active (`CUDA GPU`, `Vulkan GPU`, `OpenGL GPU`, or `CPU (Multi-Core SIMD)`).
-- **4K Timeline Scrubbing:** Set **Resampling Quality** to `Bilinear (Fast Preview)` while cutting, then switch back to `Lanczos-4 (Highest Quality)` before exporting.
+- **4K Timeline Scrubbing:** Leave **Resampling Quality** on the default `Auto (Fast Preview / Lanczos-4 Export)` — it uses ultra-fast direct multi-core Bilinear while editing and automatically renders full Lanczos-4 on Export.
 - **Faster 4K Exports in Lightworks:** In Lightworks **Project → Video → GPU Precision**, `32-bit float` transfers `132 MB` per 4K frame (`265 MB` round-trip on CPU-buffered OFX paths). If your source media is standard 8-bit or 10-bit footage and you don't require HDR float headroom, switching GPU Precision to **16-bit** (or **8-bit**) cuts memory transfer by **2×–4×** and speeds up 4K exports significantly.
 - **Trimmed Clips:** Apply LightFlow *after* making rough trims on long clips so analysis only tracks the frames you actually use.
 
