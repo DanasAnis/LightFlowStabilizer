@@ -126,6 +126,10 @@ LightFlowStabilizer/
 - **Officially supported:** **Linux** (`x86_64` and `arm64`).
 - **Other OS (Windows / macOS):** The core C++17 / OpenCV / zlib / OpenFX 1.4 engine is standard cross-platform code (and `GpuWarperCuda.cpp` already includes `nvcuda.dll` dynamic loading), so community ports to Windows or macOS are straightforward with CMake. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
+## Support This Project
+
+LightFlow Stabilizer is completely free and open-source. Building, testing, and refining these plugins takes meaningful time and resources — if this tool helps your editing workflow and you would like to support ongoing development, any contribution via **[PayPal](https://paypal.me/DanasAnis)** is deeply appreciated. Thank you!
+
 ## License & Third-Party Notices
 
 - LightFlow Stabilizer source code is licensed under the **[MIT License](LICENSE)**.
