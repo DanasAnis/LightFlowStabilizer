@@ -4,6 +4,12 @@ on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
+    paths-ignore:
+      - '.github/workflows/build-macos.yml'
+      - 'install_macos.command'
+      - 'src/ProgressUI_mac.mm'
+      - 'README.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -23,9 +29,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            C:\vcpkg\installed\x64-windows-static
+            C:\vcpkg\installed
             C:\vcpkg\packages
-          key: vcpkg-win64-static-opencv4-default-zlib-v2
+          key: vcpkg-win64-static-opencv4-default-zlib-v3
 
       - name: Install static OpenCV and zlib via vcpkg
         shell: pwsh

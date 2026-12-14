@@ -4,6 +4,11 @@ on:
   push:
     branches: [ main ]
     tags: [ 'v*' ]
+    paths-ignore:
+      - '.github/workflows/build-windows.yml'
+      - 'install_windows.bat'
+      - 'README.md'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -11,7 +16,7 @@ permissions:
 
 jobs:
   build-macos-arm64:
-    runs-on: macos-latest
+    runs-on: macos-14
     env:
       OPENCV_VER: "4.10.0"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
