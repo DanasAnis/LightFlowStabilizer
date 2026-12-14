@@ -97,14 +97,14 @@ Prebuilt, 100% self-contained 64-bit Windows bundles (**zero external DLL depend
 
 ---
 
-## Quick Install (macOS — Apple Silicon, No Compiling Required)
+## Quick Install (macOS — Universal: Apple Silicon & Intel, No Compiling Required)
 
-Prebuilt, self-contained Apple Silicon (`arm64`, macOS 12+) bundles (**zero Homebrew or Xcode dependencies** — OpenCV is statically linked and only Apple system libraries are referenced) are built automatically via GitHub Actions.
+Prebuilt, self-contained **Universal 2** (`arm64` + `x86_64`, macOS 12+) bundles (**zero Homebrew or Xcode dependencies** — OpenCV is statically linked and only Apple system libraries are referenced) are built automatically via GitHub Actions.
 
 1. **Close Lightworks / DaVinci Resolve** before installing.
-2. **Download `LightFlowStabilizer-macOS-arm64.zip`** from the **[Releases](https://github.com/DanasAnis/LightFlowStabilizer/releases)** page (or the latest green **Build macOS OFX** run under **Actions → Artifacts**).
+2. **Download `LightFlowStabilizer-macOS-Universal.zip`** from the **[Releases](https://github.com/DanasAnis/LightFlowStabilizer/releases)** page (zero GitHub account required).
 3. **Unzip** the archive, then **right-click `install_macos.command` → Open** (required once on macOS because the script is unsigned; if macOS blocks it, allow it under *System Settings → Privacy & Security → Open Anyway*).
-   - Enter your macOS administrator password when prompted — the script copies `LightFlowStabilizer.ofx.bundle` into `/Library/OFX/Plugins/`, strips the download quarantine flag, ad-hoc signs the bundle for Apple Silicon, and refreshes Lightworks' OpenFX cache.
+   - Enter your macOS administrator password when prompted — the script copies `LightFlowStabilizer.ofx.bundle` into `/Library/OFX/Plugins/`, strips the download quarantine flag, ad-hoc signs the bundle for Apple Silicon & Intel, and refreshes Lightworks' OpenFX cache.
 4. **Restart Lightworks** (**VFX → Plugins → Stabilize → LightFlow Stabilizer**) or **DaVinci Resolve**.
 
 ---
@@ -160,7 +160,7 @@ LightFlowStabilizer/
 
 - **Officially supported:** **Linux** (`x86_64` and `arm64`) — run `./install.sh` from any folder.
 - **Windows (Win64 — No Compiling Required):** Every push/release automatically builds a standalone, statically linked **`LightFlowStabilizer-Win64.zip`** via GitHub Actions (zero external OpenCV/zlib/CRT DLL dependencies). Windows users simply unzip it and double-click **`install_windows.bat`** to install into `C:\Program Files\Common Files\OFX\Plugins\` and refresh Lightworks' OpenFX cache.
-- **macOS (Apple Silicon `arm64` — No Compiling Required):** Automated GitHub Actions builds produce a self-contained static **`LightFlowStabilizer-macOS-arm64.zip`** with a native Cocoa progress bar (`src/ProgressUI_mac.mm`) and 1-click **`install_macos.command`** installer (requires macOS 12+). Intel Mac users can compile from source via CMake. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+- **macOS (Universal: Apple Silicon & Intel — No Compiling Required):** Automated GitHub Actions builds produce a self-contained static Universal 2 **`LightFlowStabilizer-macOS-Universal.zip`** (`arm64` + `x86_64`, macOS 12+) with a native Cocoa progress bar (`src/ProgressUI_mac.mm`) and 1-click **`install_macos.command`** installer. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Support This Project
 
