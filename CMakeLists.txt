@@ -72,13 +72,16 @@ target_link_libraries(LightFlowStabilizer PRIVATE
 )
 
 if(WIN32)
-    target_link_libraries(LightFlowStabilizer PRIVATE comctl32 user32)
+    target_link_libraries(LightFlowStabilizer PRIVATE comctl32 user32 gdi32)
+    if(MINGW)
+        target_link_options(LightFlowStabilizer PRIVATE -static-libgcc -static-libstdc++)
+    endif()
 elseif(APPLE)
     find_library(COCOA_FRAMEWORK Cocoa REQUIRED)
     target_link_libraries(LightFlowStabilizer PRIVATE "${COCOA_FRAMEWORK}")
 endif()
 
-if(OpenGL_FOUND)
+if(OpenGL_FOUND AND UNIX AND NOT APPLE)
     target_link_libraries(LightFlowStabilizer PRIVATE OpenGL::GL)
 endif()
 
@@ -90,16 +93,19 @@ else()
     message(STATUS "LightFlowStabilizer: Vulkan headers not found; building with CUDA + OpenGL GPU + Fast Multi-Core CPU")
 endif()
 
-target_compile_options(LightFlowStabilizer PRIVATE
-    -O3
-    -fvisibility=hidden
-    -Wall
-    -Wextra
-    -Wno-unused-parameter
-)
-
-if(ENABLE_NATIVE_OPT AND NOT CMAKE_CROSSCOMPILING)
-    target_compile_options(LightFlowStabilizer PRIVATE -march=native)
+if(MSVC)
+    target_compile_options(LightFlowStabilizer PRIVATE /O2 /W3 /EHsc /DNOMINMAX)
+else()
+    target_compile_options(LightFlowStabilizer PRIVATE
+        -O3
+        -fvisibility=hidden
+        -Wall
+        -Wextra
+        -Wno-unused-parameter
+    )
+    if(ENABLE_NATIVE_OPT AND NOT CMAKE_CROSSCOMPILING)
+        target_compile_options(LightFlowStabilizer PRIVATE -march=native)
+    endif()
 endif()
 
 set_target_properties(LightFlowStabilizer PROPERTIES
@@ -121,9 +127,16 @@ endif()
 
 set(OFX_BUNDLE_DIR "${CMAKE_BINARY_DIR}/LightFlowStabilizer.ofx.bundle")
 
+set(OFX_BIN_OUT_DIR "${OFX_BUNDLE_DIR}/Contents/${OFX_ARCH_DIR}")
 set_target_properties(LightFlowStabilizer PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${OFX_BUNDLE_DIR}/Contents/${OFX_ARCH_DIR}"
-    RUNTIME_OUTPUT_DIRECTORY "${OFX_BUNDLE_DIR}/Contents/${OFX_ARCH_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY "${OFX_BIN_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY "${OFX_BIN_OUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${OFX_BIN_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${OFX_BIN_OUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OFX_BIN_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${OFX_BIN_OUT_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${OFX_BIN_OUT_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${OFX_BIN_OUT_DIR}"
 )
 
 if(BUILD_TESTS)
@@ -140,10 +153,14 @@ if(BUILD_TESTS)
         ${OpenCV_LIBS}
         ${CMAKE_DL_LIBS}
     )
-    target_compile_options(test_ofx_harness PRIVATE
-        -O2
-        -Wall
-        -Wextra
-        -Wno-unused-parameter
-    )
+    if(MSVC)
+        target_compile_options(test_ofx_harness PRIVATE /O2 /W3 /EHsc /DNOMINMAX)
+    else()
+        target_compile_options(test_ofx_harness PRIVATE
+            -O2
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+        )
+    endif()
 endif()

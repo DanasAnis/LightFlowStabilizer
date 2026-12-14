@@ -12,7 +12,14 @@
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -620,21 +627,38 @@ double computeSharpnessMetric(const cv::Mat& img32f) {
 int main(int argc, char** argv) {
     std::string pluginPath = (argc > 1)
         ? argv[1]
+#ifdef _WIN32
+        : "LightFlowStabilizer.ofx.bundle/Contents/Win64/LightFlowStabilizer.ofx";
+#elif defined(__APPLE__)
+        : "LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx";
+#else
         : "LightFlowStabilizer.ofx.bundle/Contents/Linux-x86-64/LightFlowStabilizer.ofx";
+#endif
 
     std::cout << "=== LightFlowStabilizer OpenFX 1.4 Verification Suite ===\n";
     std::cout << "Loading plugin: " << pluginPath << "\n";
 
+#ifdef _WIN32
+    HMODULE dl = LoadLibraryA(pluginPath.c_str());
+    if (!dl) {
+        std::cerr << "FAIL: LoadLibraryA failed (Win32 error " << GetLastError() << ")\n";
+        return 1;
+    }
+    using GetNumFn = int (*)();
+    using GetPlugFn = OfxPlugin* (*)(int);
+    auto getNum = reinterpret_cast<GetNumFn>(GetProcAddress(dl, "OfxGetNumberOfPlugins"));
+    auto getPlug = reinterpret_cast<GetPlugFn>(GetProcAddress(dl, "OfxGetPlugin"));
+#else
     void* dl = dlopen(pluginPath.c_str(), RTLD_NOW);
     if (!dl) {
         std::cerr << "FAIL: dlopen failed: " << dlerror() << "\n";
         return 1;
     }
-
     using GetNumFn = int (*)();
     using GetPlugFn = OfxPlugin* (*)(int);
     auto getNum = reinterpret_cast<GetNumFn>(dlsym(dl, "OfxGetNumberOfPlugins"));
     auto getPlug = reinterpret_cast<GetPlugFn>(dlsym(dl, "OfxGetPlugin"));
+#endif
     if (!getNum || !getPlug || getNum() != 1) {
         std::cerr << "FAIL: Invalid OFX exports\n";
         return 1;
@@ -1116,7 +1140,11 @@ int main(int argc, char** argv) {
 
     plug->mainEntry(kOfxActionDestroyInstance, instA.get(), nullptr, nullptr);
     plug->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
+#ifdef _WIN32
+    FreeLibrary(dl);
+#else
     dlclose(dl);
+#endif
 
     std::cout << "\nALL TESTS PASSED SUCCESSFULLY!\n";
     return 0;

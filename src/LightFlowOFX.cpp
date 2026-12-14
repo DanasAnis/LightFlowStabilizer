@@ -681,8 +681,12 @@ OfxStatus actionLoad() {
         const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxProgressSuite, 2)));
     gProgressSuite = reinterpret_cast<OfxProgressSuiteV1*>(
         const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxProgressSuite, 1)));
+#ifdef __linux__
     gOpenGLSuite = reinterpret_cast<OfxImageEffectOpenGLRenderSuiteV1*>(
         const_cast<void*>(gHost->fetchSuite(gHost->host, kOfxOpenGLRenderSuite, 1)));
+#else
+    gOpenGLSuite = nullptr;
+#endif
     return (gEffectSuite && gPropSuite && gParamSuite) ? kOfxStatOK : kOfxStatErrMissingHostFeature;
 }
 
@@ -715,10 +719,14 @@ OfxStatus actionDescribe(OfxImageEffectHandle effect) {
     gPropSuite->propSetString(props, kOfxImageEffectPluginRenderThreadSafety, 0,
                               kOfxImageEffectRenderInstanceSafe);
 
-    // Advertise zero-copy CUDA & OpenGL GPU rendering (NVIDIA, AMD, Intel) with full CPU/Vulkan fallback
+    // Advertise zero-copy CUDA GPU rendering (Linux & Win64) and OpenGL GPU rendering (Linux only)
     gPropSuite->propSetString(props, kOfxImageEffectPropCudaRenderSupported, 0, "true");
     gPropSuite->propSetString(props, kOfxImageEffectPropCudaStreamSupported, 0, "true");
+#ifdef __linux__
     gPropSuite->propSetString(props, kOfxImageEffectPropOpenGLRenderSupported, 0, "true");
+#else
+    gPropSuite->propSetString(props, kOfxImageEffectPropOpenGLRenderSupported, 0, "false");
+#endif
 
     return kOfxStatOK;
 }
