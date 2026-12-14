@@ -76,6 +76,25 @@ cmake --build build -j"$(nproc)"
 
 ---
 
+## Quick Install (Windows — No Compiling Required)
+
+Prebuilt, 100% self-contained 64-bit Windows bundles (**zero external DLL dependencies** — OpenCV, zlib, and the C++ runtime are statically linked) are built automatically via GitHub Actions.
+
+1. **Close Lightworks / DaVinci Resolve** before installing.
+2. **Download `LightFlowStabilizer-Win64.zip`:**
+   - From the **[Releases](https://github.com/DanasAnis/LightFlowStabilizer/releases)** page *(if a tagged release is published)*, **or**
+   - From the **[Actions](https://github.com/DanasAnis/LightFlowStabilizer/actions)** tab → click the latest green **Build Windows OFX (Standalone Static)** run → scroll down to **Artifacts** → download **`LightFlowStabilizer-Win64`**.
+3. **Extract (Unzip)** the downloaded archive to any folder (do not run the installer directly from inside the zip preview).
+4. **Double-click `install_windows.bat`** and click **Yes** when Windows asks for Administrator permission.
+   - *(If Windows SmartScreen shows a "Windows protected your PC" prompt because the script is unsigned, click **More info → Run anyway** — or install manually in Step 5.)*
+   - The script copies `LightFlowStabilizer.ofx.bundle` into `C:\Program Files\Common Files\OFX\Plugins\` and refreshes Lightworks' `OpenFxPluginCache.xml` automatically.
+5. **Manual Install (Alternative):** Copy the `LightFlowStabilizer.ofx.bundle` folder into `C:\Program Files\Common Files\OFX\Plugins\`, then delete `%USERPROFILE%\Lightworks\Plug-Ins\OpenFxPluginCache.xml` so Lightworks rescans plugins cleanly.
+6. **Restart Lightworks** (look under **VFX → Plugins → Stabilize → LightFlow Stabilizer**) or **DaVinci Resolve**.
+
+*(Note: NVIDIA CUDA acceleration loads `nvcuda.dll` dynamically from your standard NVIDIA driver; AMD/Intel GPUs and non-NVIDIA systems automatically use the fast multi-core SIMD CPU warper.)*
+
+---
+
 ## Quick Start in Lightworks
 
 1. Apply **VFX → Plugins → Stabilize → LightFlow Stabilizer** to a clip on your timeline.
@@ -94,6 +113,7 @@ For a full walkthrough of every control, shooting recipes, and 4K export speed t
 LightFlowStabilizer/
 ├── CMakeLists.txt            # Release build, optional shader rebuilds, test harness
 ├── install.sh                # Portable build + install script for Linux
+├── install_windows.bat       # 1-click Windows OpenFX installer (no compiler needed)
 ├── LICENSE                   # MIT License
 ├── CONTRIBUTING.md           # Developer & porting guide
 ├── docs/
