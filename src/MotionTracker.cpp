@@ -383,21 +383,85 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
     estimateRobustTranslation(normPrev, normCurr, out.transDx, out.transDy, transInliers);
 
     // 4. Estimate 4-DOF Similarity (Translation + Rotation + Scale) via RANSAC + LM refinement
-    // Note: OpenCV's estimateAffinePartial2D supports RANSAC / LMEDS (USAC_MAGSAC is for findHomography).
+    // With 2-Pass Background-Preferred Foreground Rejection:
+    // If a large moving foreground object (e.g. passing train, bus, or person) captures the primary
+    // RANSAC model with high motion while the remaining static background forms a coherent low-motion
+    // cluster across multiple quadrants, lock onto the static background instead!
     cv::Mat simInliers;
     cv::Mat simAff = cv::estimateAffinePartial2D(
         normPrev, normCurr, simInliers,
         cv::RANSAC, ransacThreshNorm, 2000, 0.995, 15
     );
 
+    std::vector<cv::Point2f> bgPrevPts, bgCurrPts;
+    bool switchedToBackgroundCluster = false;
+
     int simInlierCount = 0;
     if (!simAff.empty() && simAff.rows == 2 && simAff.cols == 3) {
-        const double a = simAff.at<double>(0, 0);
-        const double b = simAff.at<double>(1, 0); // sin(theta) * scale
-        const double tx = simAff.at<double>(0, 2);
-        const double ty = simAff.at<double>(1, 2);
-        const double scale = std::hypot(a, b);
-        const double angle = std::atan2(b, a);
+        double a = simAff.at<double>(0, 0);
+        double b = simAff.at<double>(1, 0);
+        double tx = simAff.at<double>(0, 2);
+        double ty = simAff.at<double>(1, 2);
+        double scale = std::hypot(a, b);
+        double angle = std::atan2(b, a);
+        int cnt1 = !simInliers.empty() ? cv::countNonZero(simInliers) : 0;
+
+        // Check for a large static background cluster among rejected outliers
+        const double mag1 = std::hypot(tx, ty) + std::abs(std::log(std::max(1e-3, scale))) * 0.75;
+        if (!simInliers.empty() && mag1 > 0.015) {
+            std::vector<cv::Point2f> outPrev, outCurr;
+            outPrev.reserve(normPrev.size());
+            outCurr.reserve(normCurr.size());
+            for (size_t i = 0; i < normPrev.size(); ++i) {
+                if (!simInliers.at<uchar>(static_cast<int>(i))) {
+                    outPrev.push_back(normPrev[i]);
+                    outCurr.push_back(normCurr[i]);
+                }
+            }
+            if (outPrev.size() >= 24) {
+                cv::Mat inl2;
+                cv::Mat aff2 = cv::estimateAffinePartial2D(
+                    outPrev, outCurr, inl2,
+                    cv::RANSAC, ransacThreshNorm, 1200, 0.99, 10
+                );
+                if (!aff2.empty() && !inl2.empty()) {
+                    const int cnt2 = cv::countNonZero(inl2);
+                    const double a2 = aff2.at<double>(0, 0);
+                    const double b2 = aff2.at<double>(1, 0);
+                    const double tx2 = aff2.at<double>(0, 2);
+                    const double ty2 = aff2.at<double>(1, 2);
+                    const double s2 = std::hypot(a2, b2);
+                    const double ang2 = std::atan2(b2, a2);
+                    const double mag2 = std::hypot(tx2, ty2) + std::abs(std::log(std::max(1e-3, s2))) * 0.75;
+
+                    int qMask2 = 0;
+                    for (size_t i = 0; i < outPrev.size(); ++i) {
+                        if (inl2.at<uchar>(static_cast<int>(i))) {
+                            int q = (outPrev[i].x >= 0.0f ? 1 : 0) | (outPrev[i].y >= 0.0f ? 2 : 0);
+                            qMask2 |= (1 << q);
+                        }
+                    }
+                    const int qCnt2 = ((qMask2 & 1) ? 1 : 0) + ((qMask2 & 2) ? 1 : 0) +
+                                      ((qMask2 & 4) ? 1 : 0) + ((qMask2 & 8) ? 1 : 0);
+
+                    if (cnt2 >= 20 && cnt2 * 4 >= cnt1 && qCnt2 >= 2 &&
+                        s2 > 0.85 && s2 < 1.18 && std::abs(ang2) < 0.3 &&
+                        mag2 < 0.35 * mag1) {
+                        a = a2; b = b2; tx = tx2; ty = ty2; scale = s2; angle = ang2;
+                        cnt1 = cnt2;
+                        switchedToBackgroundCluster = true;
+                        bgPrevPts.reserve(cnt2);
+                        bgCurrPts.reserve(cnt2);
+                        for (size_t i = 0; i < outPrev.size(); ++i) {
+                            if (inl2.at<uchar>(static_cast<int>(i))) {
+                                bgPrevPts.push_back(outPrev[i]);
+                                bgCurrPts.push_back(outCurr[i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if (std::isfinite(scale) && scale > 0.75 && scale < 1.35 &&
             std::isfinite(angle) && std::abs(angle) < 0.6 &&
@@ -406,9 +470,7 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
             out.simDy = ty;
             out.simAngle = angle;
             out.simLogScale = std::log(scale);
-            if (!simInliers.empty()) {
-                simInlierCount = cv::countNonZero(simInliers);
-            }
+            simInlierCount = cnt1;
             // When similarity RANSAC has strong support, its centered (tx, ty) is
             // cleanly decoupled from camera roll and zoom, improving Translation mode accuracy.
             if (simInlierCount >= 16) {
@@ -427,12 +489,15 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
     }
 
     // 5. Estimate 8-DOF Perspective Homography via USAC_MAGSAC
+    // If 2-pass clustering locked onto a static background cluster, fit homography on background points only!
+    const auto& homPrev = (switchedToBackgroundCluster && bgPrevPts.size() >= 20) ? bgPrevPts : normPrev;
+    const auto& homCurr = (switchedToBackgroundCluster && bgCurrPts.size() >= 20) ? bgCurrPts : normCurr;
     bool perspOk = false;
     int perspInlierCount = 0;
-    if (nGood >= 20) {
+    if (homPrev.size() >= 20) {
         cv::Mat homInliers;
         cv::Mat Hmat = cv::findHomography(
-            normPrev, normCurr,
+            homPrev, homCurr,
             cv::USAC_MAGSAC, ransacThreshNorm * 1.15, homInliers, 2500, 0.995
         );
         if (!Hmat.empty() && Hmat.rows == 3 && Hmat.cols == 3) {
@@ -450,7 +515,7 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
             if (!homInliers.empty()) {
                 for (int i = 0; i < homInliers.rows; ++i) {
                     if (homInliers.at<uchar>(i)) {
-                        int q = (normPrev[i].x >= 0.0f ? 1 : 0) | (normPrev[i].y >= 0.0f ? 2 : 0);
+                        int q = (homPrev[i].x >= 0.0f ? 1 : 0) | (homPrev[i].y >= 0.0f ? 2 : 0);
                         quadMask |= (1 << q);
                     }
                 }

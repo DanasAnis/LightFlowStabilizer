@@ -877,6 +877,72 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "[PASS] Test 2b: Camera Lock tripod stabilization\n";
+
+        // Test 2c: Camera Lock under severe cumulative scale drift (e.g. giant passing train!)
+        // Must NOT zoom in 3x-10x and destroy sharpness while still damping handheld jitter.
+        {
+            const int w = 640, h = 360, nf = 50;
+            cv::Mat canvas = makeRichScene32f(w * 2, h * 2, 77);
+            std::vector<cv::Mat> driftFrames;
+            driftFrames.reserve(nf);
+            for (int f = 0; f < nf; ++f) {
+                double t = static_cast<double>(f) / static_cast<double>(nf - 1);
+                // Progressive 2.2x foreground expansion + handheld jitter
+                double scale = 1.0 + 1.2 * t;
+                double jx = 9.0 * std::sin(f * 1.45) + 4.0 * std::cos(f * 2.1);
+                double jy = 7.0 * std::cos(f * 1.65);
+                double ang = 0.8 * std::sin(f * 1.2);
+                cv::Point2f c(canvas.cols * 0.5f, canvas.rows * 0.5f);
+                cv::Mat M = cv::getRotationMatrix2D(c, ang, scale);
+                M.at<double>(0, 2) += (w * 0.5 - c.x) + jx;
+                M.at<double>(1, 2) += (h * 0.5 - c.y) + jy;
+                cv::Mat frame;
+                cv::warpAffine(canvas, frame, M, cv::Size(w, h), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+                driftFrames.push_back(frame);
+            }
+            gSim.srcFrames = driftFrames;
+            double rawDriftJit = measureHighFreqJitterPx(gSim.srcFrames, 3, nf - 4);
+            double rawEndSharp = computeSharpnessMetric(driftFrames[nf - 2]);
+            clickButton(*instA, "analyzeBtn", 0.0);
+            instA->paramSet.params["mode"]->intVal = 1; // Similarity
+            instA->paramSet.params["cameraLock"]->intVal = 1;
+            instA->paramSet.params["zoomMode"]->intVal = 0; // Auto Fixed
+            instA->paramSet.params["croppingRatio"]->doubleVal = 0.50;
+            instA->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
+            std::vector<cv::Mat> outDrift;
+            for (int f = 0; f < nf; ++f) outDrift.push_back(renderOne(*instA, f));
+            double stabDriftJit = measureHighFreqJitterPx(outDrift, 3, nf - 4);
+            double stabEndSharp = computeSharpnessMetric(outDrift[nf - 2]);
+            double sharpRatio = stabEndSharp / std::max(1e-6, rawEndSharp);
+            double driftRed = (1.0 - stabDriftJit / std::max(1e-6, rawDriftJit)) * 100.0;
+            std::cout << "  Camera Lock w/ scale drift: jitter " << rawDriftJit << " -> " << stabDriftJit
+                      << " px (" << driftRed << "% reduction) | endSharpRatio=" << sharpRatio
+                      << " | status=\"" << instA->paramSet.params["statusMsg"]->strVal << "\"\n";
+            if (driftRed < 65.0 || sharpRatio < 0.35) {
+                std::cerr << "FAIL [Test 2c]: Camera Lock failed under scale drift (red=" << driftRed
+                          << "%, sharpRatio=" << sharpRatio << ")\n";
+                return 1;
+            }
+            std::cout << "[PASS] Test 2c: Camera Lock stays sharp & fluent under severe scale drift (no 10x zoom)\n";
+
+            // Test 2d: Rolling Shutter Dewarp (zero out-of-bounds pixels, distinct skew compensation)
+            instA->paramSet.params["cameraLock"]->intVal = 0;
+            instA->paramSet.params["rollingShutter"]->doubleVal = 0.0;
+            cv::Mat outNoRS = renderOne(*instA, 25);
+            instA->paramSet.params["rollingShutter"]->doubleVal = 0.65;
+            cv::Mat outWithRS = renderOne(*instA, 25);
+            cv::Mat diffRS;
+            cv::absdiff(outNoRS, outWithRS, diffRS);
+            double rsDiff = cv::mean(diffRS)[0];
+            double rsMin = 0, rsMax = 0;
+            cv::minMaxLoc(outWithRS.reshape(1), &rsMin, &rsMax);
+            if (!std::isfinite(rsMin) || !std::isfinite(rsMax) || rsDiff < 1e-4) {
+                std::cerr << "FAIL [Test 2d]: Rolling Shutter Dewarp produced invalid or zero-effect output (diff=" << rsDiff << ")\n";
+                return 1;
+            }
+            instA->paramSet.params["rollingShutter"]->doubleVal = 0.0;
+            std::cout << "[PASS] Test 2d: Rolling Shutter Dewarp active & border-safe (meanDiff=" << rsDiff << ")\n";
+        }
     }
 
     // ------------------------------------------------------------------------

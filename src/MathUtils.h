@@ -325,6 +325,55 @@ inline double computeMinZoomForInvCorrection(const cv::Matx33d& invCorrNorm,
     return hi;
 }
 
+// Compute worst-case linear magnification (>= 1.0 when zooming in) of output frame relative to source.
+// Catches BOTH border-crop zoom (appliedZoom) AND intrinsic scale/perspective zoom inside invCorrNorm!
+inline double computeEffectiveMagnification(const cv::Matx33d& invCorrNorm,
+                                            double halfW, double halfH,
+                                            double appliedZoom = 1.0) {
+    const double invZ = 1.0 / std::max(1.0, appliedZoom);
+    const double cu[4] = {-halfW * invZ, halfW * invZ, halfW * invZ, -halfW * invZ};
+    const double cv[4] = {-halfH * invZ, -halfH * invZ, halfH * invZ, halfH * invZ};
+    double su[4], sv[4];
+    for (int i = 0; i < 4; ++i) {
+        if (!projectPoint(invCorrNorm, cu[i], cv[i], su[i], sv[i])) {
+            return 100.0;
+        }
+    }
+    const double topLen   = std::hypot(su[1] - su[0], sv[1] - sv[0]);
+    const double botLen   = std::hypot(su[2] - su[3], sv[2] - sv[3]);
+    const double leftLen  = std::hypot(su[3] - su[0], sv[3] - sv[0]);
+    const double rightLen = std::hypot(su[2] - su[1], sv[2] - sv[1]);
+    const double minH = std::max(1e-6, std::min(topLen, botLen));
+    const double minV = std::max(1e-6, std::min(leftLen, rightLen));
+    const double edgeMag = std::max((2.0 * halfW) / minH, (2.0 * halfH) / minV);
+
+    double area2 = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        int j = (i + 1) % 4;
+        area2 += su[i] * sv[j] - su[j] * sv[i];
+    }
+    const double quadArea = std::max(1e-9, 0.5 * std::abs(area2));
+    const double fullArea = (2.0 * halfW) * (2.0 * halfH);
+    const double areaMag  = std::sqrt(fullArea / quadArea);
+
+    return std::max(edgeMag, areaMag);
+}
+
+// Verify both strict source-frame containment AND that effective visual magnification
+// (combining border-crop zoom and intrinsic scale/perspective warp) stays within maxAllowedZoom.
+inline bool isCorrectionWithinZoomBudget(const cv::Matx33d& invCorrNorm,
+                                         double halfW, double halfH,
+                                         double maxAllowedZoom,
+                                         double marginNorm) {
+    if (!cornersInsideWithZoom(invCorrNorm, halfW, halfH, maxAllowedZoom, marginNorm)) {
+        return false;
+    }
+    const double reqZ = computeMinZoomForInvCorrection(
+        invCorrNorm, halfW, halfH, marginNorm, maxAllowedZoom + 0.5);
+    const double effMag = computeEffectiveMagnification(invCorrNorm, halfW, halfH, reqZ);
+    return effMag <= (maxAllowedZoom + 1e-3);
+}
+
 // Conjugate a normalized homography by FlipY = diag(1, -1, 1) to convert between
 // canonical top-down (+v down) and OpenFX/OpenGL bottom-up (+v up) coordinate spaces.
 inline cv::Matx33d flipYHomography(const cv::Matx33d& H) {

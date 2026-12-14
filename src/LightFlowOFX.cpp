@@ -43,7 +43,7 @@ constexpr const char* kPluginLongName   = "LightFlow Optical Flow Stabilizer";
 constexpr const char* kPluginGrouping   = "Stabilize";
 constexpr const char* kPluginIdentifier = "com.lightflow.OpticalFlowStabilizer";
 constexpr int kPluginVersionMajor       = 1;
-constexpr int kPluginVersionMinor       = 0;
+constexpr int kPluginVersionMinor       = 1;
 
 // Parameter internal names
 constexpr const char* kParamAnalyzeBtn     = "analyzeBtn";
@@ -59,6 +59,7 @@ constexpr const char* kParamPathSolver     = "pathSolver";
 constexpr const char* kParamResampleQual   = "resampleQuality";
 constexpr const char* kParamAccelMode      = "accelMode";
 constexpr const char* kParamManualZoom     = "manualZoom";
+constexpr const char* kParamRollingShutter = "rollingShutter";
 constexpr const char* kParamEdgeFill       = "edgeFill";
 constexpr const char* kParamTrackQuality   = "trackQuality";
 constexpr const char* kParamCenterMask     = "centerMask";
@@ -112,6 +113,7 @@ struct SolveCacheKey {
     int strengthMilli{0};
     int cropMilli{0};
     int manualZoomMilli{0};
+    int rollingShutterMilli{0};
     int aspectMilli{0};
 
     bool operator==(const SolveCacheKey& o) const {
@@ -124,6 +126,7 @@ struct SolveCacheKey {
                strengthMilli == o.strengthMilli &&
                cropMilli == o.cropMilli &&
                manualZoomMilli == o.manualZoomMilli &&
+               rollingShutterMilli == o.rollingShutterMilli &&
                aspectMilli == o.aspectMilli;
     }
 };
@@ -459,6 +462,14 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
     }
 
     const int span = std::max(1, fEnd - firstValidFrame);
+
+    // Periodic Keyframe Anchor Drift Elimination:
+    // Eliminates tiny cumulative sub-pixel optical-flow drift on long tripod/slow shots
+    // without changing the compact TrajectoryCodec storage format.
+    cv::Mat anchorGray = prevGray.clone();
+    std::vector<int> anchorWindowFrames;
+    double accumDx = 0.0, accumDy = 0.0, accumAng = 0.0, accumLogS = 0.0;
+
     for (int f = firstValidFrame + 1; f <= fEnd; ++f) {
         const int doneFrames = f - firstValidFrame;
         const double frac = static_cast<double>(doneFrames) / static_cast<double>(span);
@@ -505,6 +516,52 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
 
                 FrameStepMotion step = MotionTracker::estimateStep(prevGray, currGray, f, cfg);
                 newBlob.steps[f] = step;
+
+                if ((step.flags & FrameStepMotion::kFlagCut) != 0) {
+                    anchorGray = currGray.clone();
+                    anchorWindowFrames.clear();
+                    accumDx = accumDy = accumAng = accumLogS = 0.0;
+                } else {
+                    anchorWindowFrames.push_back(f);
+                    accumDx   += step.simDx;
+                    accumDy   += step.simDy;
+                    accumAng  += step.simAngle;
+                    accumLogS += step.simLogScale;
+
+                    const double dispFromAnchor = std::hypot(accumDx, accumDy);
+                    if (dispFromAnchor > 0.10 || anchorWindowFrames.size() >= 45) {
+                        anchorGray = currGray.clone();
+                        anchorWindowFrames.clear();
+                        accumDx = accumDy = accumAng = accumLogS = 0.0;
+                    } else if (anchorWindowFrames.size() >= 15 && !anchorGray.empty()) {
+                        FrameStepMotion direct = MotionTracker::estimateStep(anchorGray, currGray, f, cfg);
+                        if ((direct.flags & FrameStepMotion::kFlagCut) == 0 &&
+                            direct.inlierRatio >= 0.35f && direct.inlierCount >= 40) {
+                            const double ddx = direct.simDx - accumDx;
+                            const double ddy = direct.simDy - accumDy;
+                            const double dang = direct.simAngle - accumAng;
+                            const double dls = direct.simLogScale - accumLogS;
+                            // Only apply when residual is genuine sub-pixel drift (not an outlier jump)
+                            if (std::hypot(ddx, ddy) < 0.045 && std::abs(dang) < 0.04 && std::abs(dls) < 0.025) {
+                                const double invN = 1.0 / static_cast<double>(anchorWindowFrames.size());
+                                for (int wf : anchorWindowFrames) {
+                                    auto it = newBlob.steps.find(wf);
+                                    if (it == newBlob.steps.end()) continue;
+                                    it->second.simDx       += ddx * invN;
+                                    it->second.simDy       += ddy * invN;
+                                    it->second.simAngle    += dang * invN;
+                                    it->second.simLogScale += dls * invN;
+                                    it->second.transDx     += ddx * invN;
+                                    it->second.transDy     += ddy * invN;
+                                }
+                            }
+                        }
+                        anchorGray = currGray.clone();
+                        anchorWindowFrames.clear();
+                        accumDx = accumDy = accumAng = accumLogS = 0.0;
+                    }
+                }
+
                 prevGray = std::move(currGray);
                 ++decodedCount;
             }
@@ -570,8 +627,9 @@ SolveSettings readSolveSettings(OfxParamSetHandle pSet, double time, double aspe
     s.smooth        = std::clamp(getDoubleParam(pSet, kParamSmooth, time, 0.35), 0.0, 1.0);
     s.strength      = std::clamp(getDoubleParam(pSet, kParamStrength, time, 1.0), 0.0, 1.0);
     s.croppingRatio = std::clamp(getDoubleParam(pSet, kParamCroppingRatio, time, 0.50), 0.0, 1.0);
-    s.manualZoomPct = std::clamp(getDoubleParam(pSet, kParamManualZoom, time, 0.0), 0.0, 50.0);
-    s.aspectRatio   = (aspectRatio > 0.1 && aspectRatio < 10.0) ? aspectRatio : (16.0 / 9.0);
+    s.manualZoomPct  = std::clamp(getDoubleParam(pSet, kParamManualZoom, time, 0.0), 0.0, 50.0);
+    s.rollingShutter = std::clamp(getDoubleParam(pSet, kParamRollingShutter, time, 0.0), 0.0, 1.0);
+    s.aspectRatio    = (aspectRatio > 0.1 && aspectRatio < 10.0) ? aspectRatio : (16.0 / 9.0);
     return s;
 }
 
@@ -585,8 +643,9 @@ SolveCacheKey makeSolveKey(uint64_t trajVer, const SolveSettings& s) {
     k.smoothMilli       = static_cast<int>(std::llround(s.smooth * 1000.0));
     k.strengthMilli     = static_cast<int>(std::llround(s.strength * 1000.0));
     k.cropMilli         = static_cast<int>(std::llround(s.croppingRatio * 1000.0));
-    k.manualZoomMilli   = static_cast<int>(std::llround(s.manualZoomPct * 1000.0));
-    k.aspectMilli       = static_cast<int>(std::llround(s.aspectRatio * 1000.0));
+    k.manualZoomMilli     = static_cast<int>(std::llround(s.manualZoomPct * 1000.0));
+    k.rollingShutterMilli = static_cast<int>(std::llround(s.rollingShutter * 1000.0));
+    k.aspectMilli         = static_cast<int>(std::llround(s.aspectRatio * 1000.0));
     return k;
 }
 
@@ -864,6 +923,10 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
                  "Optional additional zoom percentage on top of Auto-Zoom",
                  0.0, 0.0, 50.0, 0.0, 25.0, true);
 
+    defineDouble(kParamRollingShutter, "Rolling Shutter Dewarp",
+                 "Compensates CMOS sensor jello/skew wobble on mirrorless cameras & phones (0 = off, 0.35-0.65 typical)",
+                 0.0, 0.0, 1.0, 0.0, 1.0, false);
+
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamEdgeFill, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Edge Fill (Zoom Off)");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
@@ -1107,7 +1170,8 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         std::strcmp(paramName, kParamSmooth) == 0 ||
         std::strcmp(paramName, kParamStrength) == 0 ||
         std::strcmp(paramName, kParamPathSolver) == 0 ||
-        std::strcmp(paramName, kParamManualZoom) == 0) {
+        std::strcmp(paramName, kParamManualZoom) == 0 ||
+        std::strcmp(paramName, kParamRollingShutter) == 0) {
         bool hasM = false;
         double aspect = 16.0 / 9.0;
         {

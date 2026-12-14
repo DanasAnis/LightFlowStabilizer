@@ -81,11 +81,13 @@ inline void addStencil(std::vector<std::array<double, 4>>& band,
     }
 }
 
-// Cinematographic L1/IRLS 1D Optimal Camera Path (Grundmann-inspired)
-// Minimizes: sum 0.5*(s_i - p_i)^2 + w1*||D1 s||_1 + w2*||D2 s||_1 + w3*||D3 s||_1
+// Cinematographic L1/IRLS 1D Optimal Camera Path (Grundmann-inspired) with optional
+// Look-Ahead Crop Corridor: anticipates big jolts 15-30 frames ahead and glides smoothly
+// inside +/-maxDelta instead of abruptly hitting post-hoc alpha damping!
 std::vector<double> smoothChannelL1IRLS(const std::vector<double>& raw,
                                         double smoothParam,
-                                        double epsScale) {
+                                        double epsScale,
+                                        double maxDelta = 0.0) {
     const int n = static_cast<int>(raw.size());
     if (n <= 2 || smoothParam <= 1e-4) {
         return raw;
@@ -102,6 +104,10 @@ std::vector<double> smoothChannelL1IRLS(const std::vector<double>& raw,
     const double eps2 = 0.001 * epsScale;
     const double eps3 = 0.0005 * epsScale;
 
+    const bool useCorridor = (maxDelta > 1e-4);
+    const double softZone  = 0.80 * maxDelta;
+    const double margin    = std::max(1e-5, maxDelta - softZone);
+
     std::vector<double> sol = raw;
     std::vector<std::array<double, 4>> band(n);
     std::vector<double> rhs(n);
@@ -113,8 +119,16 @@ std::vector<double> smoothChannelL1IRLS(const std::vector<double>& raw,
     const int kIterations = 16;
     for (int iter = 0; iter < kIterations; ++iter) {
         for (int i = 0; i < n; ++i) {
-            band[i] = {1.0, 0.0, 0.0, 0.0}; // Data fidelity term: 1.0 * (s_i - p_i)^2
-            rhs[i] = raw[i];
+            double dataW = 1.0;
+            if (useCorridor) {
+                const double err = std::abs(sol[i] - raw[i]);
+                if (err > softZone) {
+                    const double ex = (err - softZone) / margin;
+                    dataW += 30.0 * ex * ex + 140.0 * ex * ex * ex * ex;
+                }
+            }
+            band[i] = {dataW, 0.0, 0.0, 0.0}; // Data fidelity term: dataW * (s_i - p_i)^2
+            rhs[i] = dataW * raw[i];
         }
 
         // First derivative (constant / tripod segments)
@@ -271,6 +285,103 @@ std::vector<double> buildSmoothUpperEnvelope(const std::vector<double>& reqZoom,
     return out;
 }
 
+// Corridor-constrained L1 Tripod Lock solver for Camera Lock mode.
+// - When the raw trajectory fits inside +/-maxDelta around its median (true handheld tripod shot),
+//   locks to an exact constant median value (0.0 velocity, rock-steady tripod).
+// - When a giant moving foreground object (e.g. passing train) or long pan causes cumulative
+//   optical-flow drift beyond +/-maxDelta, smoothly glides within the safe crop corridor using
+//   strong L1 zero-velocity holds so the image stays sharp and never zooms in 5x-10x!
+std::vector<double> solveCameraLockChannel(const std::vector<double>& raw,
+                                           double maxDelta,
+                                           double epsScale) {
+    const int n = static_cast<int>(raw.size());
+    if (n <= 1) return raw;
+
+    std::vector<double> sorted = raw;
+    std::nth_element(sorted.begin(), sorted.begin() + n / 2, sorted.end());
+    const double med = sorted[n / 2];
+
+    const double safeDelta = std::max(1e-4, maxDelta);
+    double maxAbsDev = 0.0;
+    for (int i = 0; i < n; ++i) {
+        maxAbsDev = std::max(maxAbsDev, std::abs(raw[i] - med));
+    }
+
+    // Fast exact tripod lock when entire shot fits inside the safe crop corridor!
+    if (maxAbsDev <= safeDelta) {
+        return std::vector<double>(n, med);
+    }
+
+    // Initialize inside the safe corridor around raw
+    std::vector<double> sol = smoothChannelGaussian(raw, 0.85);
+    for (int i = 0; i < n; ++i) {
+        sol[i] = std::clamp(sol[i], raw[i] - safeDelta, raw[i] + safeDelta);
+    }
+
+    const double w1 = 220.0 * epsScale;
+    const double w2 = 750.0 * epsScale;
+    const double w3 = 2400.0 * epsScale;
+    const double eps1 = 0.0015 * epsScale;
+    const double eps2 = 0.0008 * epsScale;
+    const double eps3 = 0.0004 * epsScale;
+    const double softZone = 0.78 * safeDelta;
+    const double margin   = std::max(1e-5, safeDelta - softZone);
+
+    std::vector<std::array<double, 4>> band(n);
+    std::vector<double> rhs(n);
+
+    static constexpr double kD1[2] = {-1.0, 1.0};
+    static constexpr double kD2[3] = {1.0, -2.0, 1.0};
+    static constexpr double kD3[4] = {-1.0, 3.0, -3.0, 1.0};
+
+    const int kIterations = 20;
+    for (int iter = 0; iter < kIterations; ++iter) {
+        for (int i = 0; i < n; ++i) {
+            const double err = std::abs(sol[i] - raw[i]);
+            double dataW = 0.002; // Tiny fidelity inside safe corridor -> flat tripod holds!
+            if (err > softZone) {
+                const double excess = (err - softZone) / margin;
+                dataW += 45.0 * excess * excess + 220.0 * excess * excess * excess * excess;
+            }
+            band[i] = {dataW, 0.0, 0.0, 0.0};
+            rhs[i] = dataW * raw[i];
+        }
+
+        if (n >= 2) {
+            for (int i = 0; i < n - 1; ++i) {
+                double d1 = sol[i + 1] - sol[i];
+                double wt = w1 / std::sqrt(d1 * d1 + eps1 * eps1);
+                addStencil(band, i, kD1, 2, wt);
+            }
+        }
+        if (n >= 3) {
+            for (int i = 0; i < n - 2; ++i) {
+                double d2 = sol[i] - 2.0 * sol[i + 1] + sol[i + 2];
+                double wt = w2 / std::sqrt(d2 * d2 + eps2 * eps2);
+                addStencil(band, i, kD2, 3, wt);
+            }
+        }
+        if (n >= 4) {
+            for (int i = 0; i < n - 3; ++i) {
+                double d3 = -sol[i] + 3.0 * sol[i + 1] - 3.0 * sol[i + 2] + sol[i + 3];
+                double wt = w3 / std::sqrt(d3 * d3 + eps3 * eps3);
+                addStencil(band, i, kD3, 4, wt);
+            }
+        }
+
+        if (!solveSpdBanded3(band, rhs)) {
+            break;
+        }
+        sol.swap(rhs);
+    }
+
+    // Final gentle safety clamp inside +/-safeDelta
+    for (int i = 0; i < n; ++i) {
+        sol[i] = std::clamp(sol[i], raw[i] - safeDelta, raw[i] + safeDelta);
+    }
+    return sol;
+}
+
 } // namespace
 
 double PathSolver::maxZoomFromCroppingRatio(double croppingRatio) {
@@ -373,22 +484,58 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
         }
 
         if (settings.cameraLock) {
-            // Lock to middle frame of the segment -> minimizes max displacement & preserves quality!
-            const int refIdx = n / 2;
+            // Corridor-constrained L1 Tripod Lock:
+            // - Exact constant median lock whenever shake fits inside the Cropping Ratio budget.
+            // - Smooth drift-bounded tripod holds when a giant moving subject (e.g. passing train)
+            //   causes cumulative optical-flow or scale drift, preventing extreme zoom-in degradation!
+            const double effBudget = (settings.zoomMode != ZoomMode::Off)
+                                   ? std::max(1.03, maxAllowedZoom)
+                                   : 1.30;
+            const double fracShift = std::max(0.02, 1.0 - 1.0 / effBudget);
+            const double zoomAllow = std::max(0.03, effBudget - 1.0);
+
+            // Per-channel safe tripod corridor bounds (note sl(3) scale channel c=3 gives exp(3*v[3]) zoom!)
+            const std::array<double, 8> lockMaxDelta = {
+                dims.halfW * fracShift * 0.92,                         // 0: tx
+                dims.halfH * fracShift * 0.92,                         // 1: ty
+                std::min(0.22, zoomAllow * 0.45),                      // 2: rot (rad)
+                std::min(0.032, std::log(1.0 + zoomAllow * 0.40) / 3.0), // 3: logScale (caps intrinsic scale <= ~8-10%)
+                std::min(0.025, zoomAllow * 0.10),                     // 4: aspect
+                std::min(0.025, zoomAllow * 0.10),                     // 5: shear
+                std::min(0.025, zoomAllow * 0.10),                     // 6: px
+                std::min(0.025, zoomAllow * 0.10)                      // 7: py
+            };
             for (int c = 0; c < activeDofs; ++c) {
-                std::fill(smoothTraj[c].begin(), smoothTraj[c].end(), rawTraj[c][refIdx]);
+                smoothTraj[c] = solveCameraLockChannel(rawTraj[c], lockMaxDelta[c], kChannelEpsScale[c]);
             }
         } else {
+            const double effBudget = (settings.zoomMode != ZoomMode::Off)
+                                   ? std::max(1.03, maxAllowedZoom)
+                                   : 0.0;
+            const double fracShift = (effBudget > 0.0) ? std::max(0.02, 1.0 - 1.0 / effBudget) : 0.0;
+            const double zoomAllow = (effBudget > 0.0) ? std::max(0.03, effBudget - 1.0) : 0.0;
+            const std::array<double, 8> corridorMaxDelta = {
+                dims.halfW * fracShift * 0.96,
+                dims.halfH * fracShift * 0.96,
+                std::min(0.24, zoomAllow * 0.50),
+                (effBudget > 0.0) ? std::min(0.040, std::log(1.0 + zoomAllow * 0.55) / 3.0) : 0.0,
+                std::min(0.030, zoomAllow * 0.14),
+                std::min(0.030, zoomAllow * 0.14),
+                std::min(0.030, zoomAllow * 0.14),
+                std::min(0.030, zoomAllow * 0.14)
+            };
+
             for (int c = 0; c < activeDofs; ++c) {
-                // In Translation + Horizon mode, give the Z-axis roll channel (c == 2) firmer
-                // horizon-locking smoothing so the horizon and vertical lines stay level and steady
-                // without affecting X/Y pan responsiveness.
+                // Gimbal Roll Smoothing: give Z-axis horizon roll (c == 2) firmer smoothing
+                // across all rotational modes so horizons stay level like a 3-axis gimbal!
                 double chanSmooth = smooth;
-                if (settings.mode == StabilizeMode::TranslationHorizon && c == 2) {
-                    chanSmooth = std::min(1.0, smooth * 1.35 + 0.25);
+                if (c == 2 && activeDofs >= 3) {
+                    const double rollBoost = (settings.mode == StabilizeMode::TranslationHorizon) ? 0.25 : 0.18;
+                    chanSmooth = std::min(1.0, smooth * 1.35 + rollBoost);
                 }
                 if (settings.solver == PathSolverType::CinematicL1) {
-                    smoothTraj[c] = smoothChannelL1IRLS(rawTraj[c], chanSmooth, kChannelEpsScale[c]);
+                    smoothTraj[c] = smoothChannelL1IRLS(rawTraj[c], chanSmooth, kChannelEpsScale[c],
+                                                        corridorMaxDelta[c]);
                 } else {
                     smoothTraj[c] = smoothChannelGaussian(rawTraj[c], chanSmooth);
                 }
@@ -404,6 +551,40 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
             }
         }
 
+        // Optional CMOS Rolling Shutter ("Jello") Dewarp matrix S_rs[i]:
+        // Compensates linear top-to-bottom scanline skew from fast horizontal/vertical camera velocity.
+        // Composing S_rs directly into invCorrNorm makes rolling shutter dewarp 100% zero-cost
+        // on CUDA, Vulkan, OpenGL, and CPU, AND automatically included in Auto-Zoom containment!
+        const double rsStrength = std::clamp(settings.rollingShutter, 0.0, 1.0) * strength;
+        std::vector<cv::Matx33d> rsMats(n, cv::Matx33d::eye());
+        if (rsStrength > 1e-4 && n >= 2) {
+            std::vector<double> vxRaw(n, 0.0), vyRaw(n, 0.0);
+            for (int i = 0; i < n; ++i) {
+                const int i0 = std::max(0, i - 1);
+                const int i1 = std::min(n - 1, i + 1);
+                const double dt = static_cast<double>(std::max(1, i1 - i0));
+                vxRaw[i] = (rawTraj[0][i1] - rawTraj[0][i0]) / dt;
+                vyRaw[i] = (rawTraj[1][i1] - rawTraj[1][i0]) / dt;
+            }
+            const double invFullH = 1.0 / std::max(1e-4, 2.0 * dims.halfH);
+            const double maxRsX = 0.14 * dims.halfW;
+            const double maxRsY = 0.10 * dims.halfH;
+            for (int i = 0; i < n; ++i) {
+                const int im = std::max(0, i - 1);
+                const int ip = std::min(n - 1, i + 1);
+                // 3-tap temporal smooth prevents single-frame noise jitter on scanline shear
+                const double vx = 0.25 * vxRaw[im] + 0.50 * vxRaw[i] + 0.25 * vxRaw[ip];
+                const double vy = 0.25 * vyRaw[im] + 0.50 * vyRaw[i] + 0.25 * vyRaw[ip];
+                const double rsX = std::clamp(vx * rsStrength, -maxRsX, maxRsX);
+                const double rsY = std::clamp(vy * rsStrength, -maxRsY, maxRsY);
+                rsMats[i] = cv::Matx33d(
+                    1.0, rsX * invFullH, 0.0,
+                    0.0, 1.0 + rsY * invFullH, 0.0,
+                    0.0, 0.0, 1.0
+                );
+            }
+        }
+
         // 3. Enforce Cropping Ratio budget (when Auto-Zoom is active)
         // Smoothly dampens extreme bumps so one bad jolt never ruins the entire clip's sharpness!
         std::vector<double> alpha(n, 1.0);
@@ -414,19 +595,20 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
             for (int i = 0; i < n; ++i) {
                 Vec8d negDelta;
                 for (int c = 0; c < 8; ++c) negDelta[c] = -deltaQ[i][c];
-                cv::Matx33d invC = matExp3x3(vec8ToSl3(negDelta));
-                double reqZ = computeMinZoomForInvCorrection(invC, dims.halfW, dims.halfH, borderSafetyNorm, 4.0);
+                cv::Matx33d invC = normalizeH22(rsMats[i] * matExp3x3(vec8ToSl3(negDelta)));
 
-                if (reqZ > maxAllowedZoom) {
+                if (!isCorrectionWithinZoomBudget(invC, dims.halfW, dims.halfH, maxAllowedZoom, borderSafetyNorm)) {
                     anyExceeded = true;
-                    // Binary search for largest alpha in [0, 1] such that reqZoom <= maxAllowedZoom
+                    // Binary search for largest alpha in [0, 1] such that BOTH border containment
+                    // AND effective visual magnification stay strictly <= maxAllowedZoom!
                     double lo = 0.0, hi = 1.0;
                     for (int it = 0; it < 16; ++it) {
                         double mid = 0.5 * (lo + hi);
                         Vec8d scaledNeg;
                         for (int c = 0; c < 8; ++c) scaledNeg[c] = -deltaQ[i][c] * mid;
-                        cv::Matx33d invMid = matExp3x3(vec8ToSl3(scaledNeg));
-                        if (cornersInsideWithZoom(invMid, dims.halfW, dims.halfH, maxAllowedZoom, borderSafetyNorm)) {
+                        cv::Matx33d rsBlend = cv::Matx33d::eye() + (rsMats[i] - cv::Matx33d::eye()) * mid;
+                        cv::Matx33d invMid = normalizeH22(rsBlend * matExp3x3(vec8ToSl3(scaledNeg)));
+                        if (isCorrectionWithinZoomBudget(invMid, dims.halfW, dims.halfH, maxAllowedZoom, borderSafetyNorm)) {
                             lo = mid;
                         } else {
                             hi = mid;
@@ -451,7 +633,8 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
             for (int c = 0; c < 8; ++c) {
                 negDelta[c] = -deltaQ[i][c] * alpha[i];
             }
-            invCorrs[i] = normalizeH22(matExp3x3(vec8ToSl3(negDelta)));
+            cv::Matx33d rsBlend = cv::Matx33d::eye() + (rsMats[i] - cv::Matx33d::eye()) * alpha[i];
+            invCorrs[i] = normalizeH22(rsBlend * matExp3x3(vec8ToSl3(negDelta)));
             reqZooms[i] = computeMinZoomForInvCorrection(
                 invCorrs[i], dims.halfW, dims.halfH, borderSafetyNorm, 4.0);
             if (reqZooms[i] > segMaxReqZoom) {
@@ -494,8 +677,9 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
             );
             sf.invWarpNorm = normalizeH22(invCorrs[i] * invZoomMat);
 
-            if (sf.appliedZoom > result.maxAppliedZoom) {
-                result.maxAppliedZoom = sf.appliedZoom;
+            const double effMag = computeEffectiveMagnification(invCorrs[i], dims.halfW, dims.halfH, sf.appliedZoom);
+            if (std::max(sf.appliedZoom, effMag) > result.maxAppliedZoom) {
+                result.maxAppliedZoom = std::max(sf.appliedZoom, effMag);
             }
             result.frames[sf.frame] = sf;
         }

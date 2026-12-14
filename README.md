@@ -17,10 +17,12 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
   - **Translation + Horizon (3-DOF Rigid):** Corrects X/Y shake and locks horizon/vertical roll (Z-axis rotation) with **zero zoom pumping and zero perspective warping** — great for architectural, horizon, and parallax shots where Perspective feels wobbly.
   - **Translation (2-DOF):** Corrects X/Y shake only — decoupled from roll so rotating shots never leak bogus shifts.
   - All four models are derived from one bidirectional optical-flow pass, so switching modes is instantaneous with no re-analysis.
-- **Cinematographic Path Optimization**
-  - **Cinematic L1 (Optimal Path):** Fast `O(N)` banded IRLS solver operating in `SL(3)` Lie-algebra space produces tripod-steady holds, silky constant-velocity pans, and smooth ease-in/out without cumulative drift.
+- **Cinematographic Path Optimization & Background Tracking (`v1.1`)**
+  - **Corridor-Constrained Cinematic L1 (Optimal Path):** Fast `O(N)` banded IRLS solver operating in `SL(3)` Lie-algebra space anticipates crop boundaries ahead of big jolts, pairs with **Gimbal Roll Smoothing** for dead-level horizons, and produces silky constant-velocity pans and ease-in/out.
   - **Zero-Phase Gaussian:** Boundary-reflected low-pass smoothing for fast continuous action.
-  - **Camera Lock:** Locks shots to the clip's midpoint reference frame to cut required crop zoom in half.
+  - **Drift-Safe Camera Lock:** Median-anchored corridor-constrained L1 tripod lock with strict **effective magnification protection** — stays locked like a concrete tripod on handheld shots while resisting scale-drift zoom-ins when huge moving subjects (e.g. passing trains/cars) cross the frame.
+  - **Background-Focused Optical Flow & Keyframe Drift Anchoring:** 2-pass RANSAC automatically rejects fast-moving foreground clusters in favor of the static background, while periodic keyframe anchor verification eliminates long-shot sub-pixel drift.
+  - **Rolling Shutter Dewarp:** Real-time velocity-compensated CMOS scanline jello/skew correction (`0.0–1.0`, zero extra GPU cost across CUDA, Vulkan, OpenGL, and CPU).
   - **Automatic Scene Cut Detection:** Splits trajectories cleanly at hard cuts so neighboring shots never affect each other.
 - **Original Video Quality Preservation**
   - **Native 32-bit Float (HDR/Log), 16-bit, and 8-bit Processing:** Optical flow runs on a CLAHE-enhanced luma proxy while final warping operates directly on full-resolution, full-bit-depth host frames without clamping HDR highlights (`> 1.0`).

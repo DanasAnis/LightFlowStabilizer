@@ -15,8 +15,9 @@ struct SolveSettings {
     bool cameraLock{false};
     double smooth{0.35};        // 0.0 .. 1.0
     double strength{1.0};       // 0.0 .. 1.0
-    double croppingRatio{0.50}; // 0.0 (max crop 50%) .. 1.0 (min crop 0%)
-    double manualZoomPct{0.0};  // 0.0 .. 50.0 extra user zoom %
+    double croppingRatio{0.50};  // 0.0 (max crop 50%) .. 1.0 (min crop 0%)
+    double manualZoomPct{0.0};   // 0.0 .. 50.0 extra user zoom %
+    double rollingShutter{0.0};  // 0.0 (off) .. 1.0 (CMOS rolling shutter jello compensation)
     double aspectRatio{16.0 / 9.0};
 };
 
