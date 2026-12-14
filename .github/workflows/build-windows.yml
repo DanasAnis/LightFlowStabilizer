@@ -27,7 +27,7 @@ jobs:
             C:\vcpkg\packages
           key: vcpkg-win64-static-opencv4-default-zlib-v2
 
-      - name: Install static OpenCV (default-features: core/imgproc/video/calib3d/imgcodecs) and zlib via vcpkg
+      - name: Install static OpenCV and zlib via vcpkg
         shell: pwsh
         run: |
           $vcpkg = "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe"
