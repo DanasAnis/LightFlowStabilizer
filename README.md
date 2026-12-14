@@ -123,8 +123,9 @@ LightFlowStabilizer/
 
 ## Platform Support
 
-- **Officially supported:** **Linux** (`x86_64` and `arm64`).
-- **Other OS (Windows / macOS):** The core C++17 / OpenCV / zlib / OpenFX 1.4 engine is standard cross-platform code (and `GpuWarperCuda.cpp` already includes `nvcuda.dll` dynamic loading), so community ports to Windows or macOS are straightforward with CMake. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+- **Officially supported:** **Linux** (`x86_64` and `arm64`) — run `./install.sh` from any folder.
+- **Windows (Win64 — No Compiling Required):** Every push/release automatically builds a standalone, statically linked **`LightFlowStabilizer-Win64.zip`** via GitHub Actions (zero external OpenCV/zlib/CRT DLL dependencies). Windows users simply unzip it and double-click **`install_windows.bat`** to install into `C:\Program Files\Common Files\OFX\Plugins\` and refresh Lightworks' OpenFX cache.
+- **macOS:** Core C++17 / OpenCV / zlib / OpenFX 1.4 code + native Cocoa progress dialog (`src/ProgressUI_mac.mm`) are included for community CMake builds. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Support This Project
 

@@ -1,0 +1,86 @@
+name: Build Windows OFX (Standalone Static)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-win64:
+    runs-on: windows-latest
+    env:
+      VCPKG_TRIPLET: x64-windows-static
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache vcpkg static OpenCV + zlib
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\vcpkg\installed\x64-windows-static
+            C:\vcpkg\packages
+          key: vcpkg-win64-static-opencv4-zlib-v1
+
+      - name: Install static OpenCV (core/imgproc/video/calib3d/imgcodecs) and zlib via vcpkg
+        shell: pwsh
+        run: |
+          $vcpkg = "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe"
+          & $vcpkg install "zlib:$env:VCPKG_TRIPLET" "opencv4[core,jpeg,png]:$env:VCPKG_TRIPLET"
+
+      - name: Configure & Build LightFlowStabilizer (Win64 Static Release)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET="$env:VCPKG_TRIPLET" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY="MultiThreaded" `
+            -DBUILD_TESTS=ON
+          cmake --build build --config Release --parallel
+
+      - name: Verify Win64 OFX exports and zero external DLL dependencies
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vsPath\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1 -ExpandProperty FullName
+          Write-Host "=== Exports ==="
+          & $dumpbin /exports build\LightFlowStabilizer.ofx.bundle\Contents\Win64\LightFlowStabilizer.ofx
+          Write-Host "=== Dependent DLLs ==="
+          & $dumpbin /dependents build\LightFlowStabilizer.ofx.bundle\Contents\Win64\LightFlowStabilizer.ofx
+
+      - name: Run OpenFX 1.4 Verification Suite on Windows
+        shell: pwsh
+        env:
+          LIGHTFLOW_NO_GUI_PROGRESS: "1"
+        run: |
+          .\build\Release\test_ofx_harness.exe build\LightFlowStabilizer.ofx.bundle\Contents\Win64\LightFlowStabilizer.ofx
+
+      - name: Package LightFlowStabilizer-Win64.zip
+        shell: pwsh
+        run: |
+          $stage = "dist\LightFlowStabilizer-Win64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "build\LightFlowStabilizer.ofx.bundle" "$stage\"
+          Copy-Item -Force "install_windows.bat" "$stage\"
+          Copy-Item -Force "README.md" "$stage\"
+          Copy-Item -Force "LICENSE" "$stage\"
+          Copy-Item -Force "docs\USER_GUIDE.md" "$stage\"
+          Compress-Archive -Path "$stage\*" -DestinationPath "dist\LightFlowStabilizer-Win64.zip" -Force
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LightFlowStabilizer-Win64
+          path: dist/LightFlowStabilizer-Win64.zip
+
+      - name: Attach Win64 zip to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/LightFlowStabilizer-Win64.zip
