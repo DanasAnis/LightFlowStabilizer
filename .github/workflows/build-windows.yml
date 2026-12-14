@@ -25,13 +25,13 @@ jobs:
           path: |
             C:\vcpkg\installed\x64-windows-static
             C:\vcpkg\packages
-          key: vcpkg-win64-static-opencv4-zlib-v1
+          key: vcpkg-win64-static-opencv4-default-zlib-v2
 
-      - name: Install static OpenCV (core/imgproc/video/calib3d/imgcodecs) and zlib via vcpkg
+      - name: Install static OpenCV (default-features: core/imgproc/video/calib3d/imgcodecs) and zlib via vcpkg
         shell: pwsh
         run: |
           $vcpkg = "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe"
-          & $vcpkg install "zlib:$env:VCPKG_TRIPLET" "opencv4[core,jpeg,png]:$env:VCPKG_TRIPLET"
+          & $vcpkg install "zlib:$env:VCPKG_TRIPLET" "opencv4:$env:VCPKG_TRIPLET"
 
       - name: Configure & Build LightFlowStabilizer (Win64 Static Release)
         shell: pwsh
