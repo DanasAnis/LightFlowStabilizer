@@ -97,6 +97,18 @@ Prebuilt, 100% self-contained 64-bit Windows bundles (**zero external DLL depend
 
 ---
 
+## Quick Install (macOS — Apple Silicon, No Compiling Required)
+
+Prebuilt, self-contained Apple Silicon (`arm64`, macOS 12+) bundles (**zero Homebrew or Xcode dependencies** — OpenCV is statically linked and only Apple system libraries are referenced) are built automatically via GitHub Actions.
+
+1. **Close Lightworks / DaVinci Resolve** before installing.
+2. **Download `LightFlowStabilizer-macOS-arm64.zip`** from the **[Releases](https://github.com/DanasAnis/LightFlowStabilizer/releases)** page (or the latest green **Build macOS OFX** run under **Actions → Artifacts**).
+3. **Unzip** the archive, then **right-click `install_macos.command` → Open** (required once on macOS because the script is unsigned; if macOS blocks it, allow it under *System Settings → Privacy & Security → Open Anyway*).
+   - Enter your macOS administrator password when prompted — the script copies `LightFlowStabilizer.ofx.bundle` into `/Library/OFX/Plugins/`, strips the download quarantine flag, ad-hoc signs the bundle for Apple Silicon, and refreshes Lightworks' OpenFX cache.
+4. **Restart Lightworks** (**VFX → Plugins → Stabilize → LightFlow Stabilizer**) or **DaVinci Resolve**.
+
+---
+
 ## Quick Start in Lightworks
 
 1. Apply **VFX → Plugins → Stabilize → LightFlow Stabilizer** to a clip on your timeline.
@@ -116,6 +128,7 @@ LightFlowStabilizer/
 ├── CMakeLists.txt            # Release build, optional shader rebuilds, test harness
 ├── install.sh                # Portable build + install script for Linux
 ├── install_windows.bat       # 1-click Windows OpenFX installer (no compiler needed)
+├── install_macos.command     # 1-click macOS OpenFX installer (no compiler needed)
 ├── LICENSE                   # MIT License
 ├── CONTRIBUTING.md           # Developer & porting guide
 ├── docs/
@@ -147,7 +160,7 @@ LightFlowStabilizer/
 
 - **Officially supported:** **Linux** (`x86_64` and `arm64`) — run `./install.sh` from any folder.
 - **Windows (Win64 — No Compiling Required):** Every push/release automatically builds a standalone, statically linked **`LightFlowStabilizer-Win64.zip`** via GitHub Actions (zero external OpenCV/zlib/CRT DLL dependencies). Windows users simply unzip it and double-click **`install_windows.bat`** to install into `C:\Program Files\Common Files\OFX\Plugins\` and refresh Lightworks' OpenFX cache.
-- **macOS:** Core C++17 / OpenCV / zlib / OpenFX 1.4 code + native Cocoa progress dialog (`src/ProgressUI_mac.mm`) are included for community CMake builds. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+- **macOS (Apple Silicon `arm64` — No Compiling Required):** Automated GitHub Actions builds produce a self-contained static **`LightFlowStabilizer-macOS-arm64.zip`** with a native Cocoa progress bar (`src/ProgressUI_mac.mm`) and 1-click **`install_macos.command`** installer (requires macOS 12+). Intel Mac users can compile from source via CMake. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## Support This Project
 

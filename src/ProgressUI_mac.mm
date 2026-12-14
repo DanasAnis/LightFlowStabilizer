@@ -52,6 +52,7 @@ static void pumpMacMainEventsOnce() {
 }
 
 void* macProgressStart(const std::string& title, const std::string& initialText) {
+    if (NSApp == nil) return nullptr;
     auto* h = new MacProgressHandle();
 
     auto createUi = ^{
