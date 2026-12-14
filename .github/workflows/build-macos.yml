@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-macos-arm64:
-    runs-on: macos-14
+    runs-on: macos-15
     env:
       OPENCV_VER: "4.10.0"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
