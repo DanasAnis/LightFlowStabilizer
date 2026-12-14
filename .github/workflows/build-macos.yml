@@ -1,4 +1,4 @@
-name: Build macOS OFX (Standalone Static)
+name: Build macOS OFX (Universal Standalone Static)
 
 on:
   push:
@@ -15,8 +15,8 @@ permissions:
   contents: write
 
 jobs:
-  build-macos-arm64:
-    runs-on: macos-15
+  build-macos-universal:
+    runs-on: macos-15-intel
     env:
       OPENCV_VER: "4.10.0"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -25,70 +25,104 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache static OpenCV for macOS arm64
+      - name: Cache static OpenCV (arm64 + x86_64)
         id: cache-opencv
         uses: actions/cache@v4
         with:
-          path: ~/opencv-static-arm64
-          key: macos-arm64-opencv-${{ env.OPENCV_VER }}-minimal-static-v1
+          path: |
+            ~/opencv-static-x86_64
+            ~/opencv-static-arm64
+          key: macos-universal-opencv-${{ env.OPENCV_VER }}-minimal-static-v1
 
-      - name: Build minimal static OpenCV (core/imgproc/video/calib3d/imgcodecs)
+      - name: Build minimal static OpenCV for x86_64 and arm64
         if: steps.cache-opencv.outputs.cache-hit != 'true'
         run: |
           set -e
           curl -sSL "https://github.com/opencv/opencv/archive/refs/tags/${OPENCV_VER}.tar.gz" -o /tmp/opencv.tar.gz
           tar -xzf /tmp/opencv.tar.gz -C /tmp
-          cmake -S "/tmp/opencv-${OPENCV_VER}" -B /tmp/opencv-build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
-            -DCMAKE_INSTALL_PREFIX="${HOME}/opencv-static-arm64" \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_LIST=core,imgproc,video,calib3d,imgcodecs \
-            -DBUILD_TESTS=OFF \
-            -DBUILD_PERF_TESTS=OFF \
-            -DBUILD_EXAMPLES=OFF \
-            -DBUILD_opencv_apps=OFF \
-            -DBUILD_JAVA=OFF \
-            -DBUILD_opencv_python2=OFF \
-            -DBUILD_opencv_python3=OFF \
-            -DWITH_FFMPEG=OFF \
-            -DWITH_QT=OFF \
-            -DWITH_GTK=OFF \
-            -DWITH_VTK=OFF \
-            -DWITH_OPENCL=OFF \
-            -DWITH_IPP=OFF \
-            -DWITH_JPEG=OFF \
-            -DWITH_PNG=OFF \
-            -DWITH_TIFF=OFF \
-            -DWITH_WEBP=OFF \
-            -DWITH_OPENEXR=OFF \
-            -DWITH_JASPER=OFF \
-            -DWITH_ADE=OFF \
-            -DWITH_PROTOBUF=OFF \
-            -DWITH_QUIRC=OFF \
-            -DWITH_OBSENSOR=OFF \
-            -DWITH_AVFOUNDATION=OFF
-          cmake --build /tmp/opencv-build -j"$(sysctl -n hw.ncpu)"
-          cmake --install /tmp/opencv-build
-          rm -rf /tmp/opencv.tar.gz "/tmp/opencv-${OPENCV_VER}" /tmp/opencv-build
+          NCPU="$(sysctl -n hw.ncpu)"
 
-      - name: Configure and Build LightFlowStabilizer (macOS arm64 Static)
+          build_cv() {
+            local ARCH="$1"
+            local EXTRA_FLAGS="$2"
+            cmake -S "/tmp/opencv-${OPENCV_VER}" -B "/tmp/opencv-build-${ARCH}" \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
+              -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
+              -DCMAKE_INSTALL_PREFIX="${HOME}/opencv-static-${ARCH}" \
+              -DBUILD_SHARED_LIBS=OFF \
+              -DBUILD_LIST=core,imgproc,video,calib3d,imgcodecs \
+              -DBUILD_TESTS=OFF \
+              -DBUILD_PERF_TESTS=OFF \
+              -DBUILD_EXAMPLES=OFF \
+              -DBUILD_opencv_apps=OFF \
+              -DBUILD_JAVA=OFF \
+              -DBUILD_opencv_python2=OFF \
+              -DBUILD_opencv_python3=OFF \
+              -DWITH_FFMPEG=OFF \
+              -DWITH_QT=OFF \
+              -DWITH_GTK=OFF \
+              -DWITH_VTK=OFF \
+              -DWITH_OPENCL=OFF \
+              -DWITH_IPP=OFF \
+              -DWITH_JPEG=OFF \
+              -DWITH_PNG=OFF \
+              -DWITH_TIFF=OFF \
+              -DWITH_WEBP=OFF \
+              -DWITH_OPENEXR=OFF \
+              -DWITH_JASPER=OFF \
+              -DWITH_ADE=OFF \
+              -DWITH_PROTOBUF=OFF \
+              -DWITH_QUIRC=OFF \
+              -DWITH_OBSENSOR=OFF \
+              -DWITH_AVFOUNDATION=OFF \
+              ${EXTRA_FLAGS}
+            cmake --build "/tmp/opencv-build-${ARCH}" -j"${NCPU}"
+            cmake --install "/tmp/opencv-build-${ARCH}"
+            rm -rf "/tmp/opencv-build-${ARCH}"
+          }
+
+          build_cv x86_64 "-DCMAKE_SYSTEM_PROCESSOR=x86_64"
+          build_cv arm64  "-DCMAKE_SYSTEM_PROCESSOR=arm64 -DCV_ENABLE_INTRINSICS=ON -DCPU_BASELINE=NEON -DCPU_DISPATCH="
+          rm -rf /tmp/opencv.tar.gz "/tmp/opencv-${OPENCV_VER}"
+
+      - name: Build LightFlowStabilizer for x86_64 and arm64 and merge Universal 2 binary
         run: |
           set -e
-          cmake -S . -B build \
+          NCPU="$(sysctl -n hw.ncpu)"
+
+          # 1. Native x86_64 build (with test harness)
+          cmake -S . -B build-x86_64 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
+            -DOpenCV_DIR="${HOME}/opencv-static-x86_64/lib/cmake/opencv4" \
+            -DENABLE_NATIVE_OPT=OFF \
+            -DBUILD_TESTS=ON
+          cmake --build build-x86_64 -j"${NCPU}"
+
+          # 2. Cross-compiled Apple Silicon arm64 build
+          cmake -S . -B build-arm64 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
             -DOpenCV_DIR="${HOME}/opencv-static-arm64/lib/cmake/opencv4" \
             -DENABLE_NATIVE_OPT=OFF \
-            -DBUILD_TESTS=ON
-          cmake --build build -j"$(sysctl -n hw.ncpu)"
+            -DBUILD_TESTS=OFF
+          cmake --build build-arm64 -j"${NCPU}"
 
-      - name: Add macOS Info.plist and ad-hoc sign bundle
+          # 3. Combine into Universal 2 OFX bundle (Apple Silicon + Intel)
+          BUNDLE="build-universal/LightFlowStabilizer.ofx.bundle"
+          mkdir -p "${BUNDLE}/Contents/MacOS"
+          lipo -create \
+            "build-x86_64/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx" \
+            "build-arm64/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx" \
+            -output "${BUNDLE}/Contents/MacOS/LightFlowStabilizer.ofx"
+
+      - name: Add macOS Info.plist and ad-hoc sign Universal bundle
         run: |
           set -e
-          BUNDLE="build/LightFlowStabilizer.ofx.bundle"
+          BUNDLE="build-universal/LightFlowStabilizer.ofx.bundle"
           cat > "${BUNDLE}/Contents/Info.plist" << 'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -115,47 +149,52 @@ jobs:
           PLIST
           codesign --force --deep --sign - "${BUNDLE}"
 
-      - name: Verify macOS OFX exports and Apple-system-only dylib links
+      - name: Verify Universal architectures, OFX exports, and Apple-system-only dylibs
         run: |
           set -e
-          BIN="build/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx"
-          echo "=== Architecture ==="
+          BIN="build-universal/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx"
+          echo "=== Universal Architectures ==="
+          lipo -info "${BIN}"
           file "${BIN}"
-          echo "=== Exported OFX symbols ==="
-          nm -gU "${BIN}" | grep OfxGet
+          echo "=== Exported OFX symbols (x86_64 + arm64) ==="
+          nm -arch x86_64 -gU "${BIN}" | grep OfxGet
+          nm -arch arm64  -gU "${BIN}" | grep OfxGet
           echo "=== Linked dylibs (must be /usr/lib or /System/Library only) ==="
-          otool -L "${BIN}"
-          if otool -L "${BIN}" | tail -n +2 | grep -vE "^\s*(/usr/lib/|/System/Library/)"; then
-            echo "ERROR: Found non-system dylib dependency!"
-            exit 1
-          fi
+          otool -arch x86_64 -L "${BIN}"
+          otool -arch arm64  -L "${BIN}"
+          for ARCH in x86_64 arm64; do
+            if otool -arch "${ARCH}" -L "${BIN}" | tail -n +2 | grep -vE "^\s*(/usr/lib/|/System/Library/)"; then
+              echo "ERROR: Found non-system dylib dependency in ${ARCH} slice!"
+              exit 1
+            fi
+          done
 
       - name: Run OpenFX 1.4 Verification Suite on macOS
         env:
           LIGHTFLOW_NO_GUI_PROGRESS: "1"
         run: |
-          ./build/test_ofx_harness build/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx
+          ./build-x86_64/test_ofx_harness build-universal/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx
 
-      - name: Package LightFlowStabilizer-macOS-arm64.zip
+      - name: Package LightFlowStabilizer-macOS-Universal.zip
         run: |
           set -e
-          STAGE="dist/LightFlowStabilizer-macOS-arm64"
+          STAGE="dist/LightFlowStabilizer-macOS-Universal"
           mkdir -p "${STAGE}"
-          cp -a "build/LightFlowStabilizer.ofx.bundle" "${STAGE}/"
+          cp -a "build-universal/LightFlowStabilizer.ofx.bundle" "${STAGE}/"
           cp -f "install_macos.command" "${STAGE}/"
           chmod +x "${STAGE}/install_macos.command"
           cp -f "README.md" "LICENSE" "docs/USER_GUIDE.md" "${STAGE}/"
-          (cd "${STAGE}" && zip -qry "../LightFlowStabilizer-macOS-arm64.zip" .)
-          ls -lh dist/LightFlowStabilizer-macOS-arm64.zip
+          (cd "${STAGE}" && zip -qry "../LightFlowStabilizer-macOS-Universal.zip" .)
+          ls -lh dist/LightFlowStabilizer-macOS-Universal.zip
 
-      - name: Upload macOS Release Artifact
+      - name: Upload macOS Universal Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LightFlowStabilizer-macOS-arm64
-          path: dist/LightFlowStabilizer-macOS-arm64.zip
+          name: LightFlowStabilizer-macOS-Universal
+          path: dist/LightFlowStabilizer-macOS-Universal.zip
 
-      - name: Attach macOS zip to GitHub Release (on v* tag)
+      - name: Attach macOS Universal zip to GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/LightFlowStabilizer-macOS-arm64.zip
+          files: dist/LightFlowStabilizer-macOS-Universal.zip
