@@ -115,14 +115,22 @@ void fastWarpBilinear32fCpu(const cv::Mat& src,
     const float fh10 = static_cast<float>(h10), fh11 = static_cast<float>(h11), fh12 = static_cast<float>(h12);
     const float fh20 = static_cast<float>(h20), fh21 = static_cast<float>(h21), fh22 = static_cast<float>(h22);
 
-    const float* const __restrict__ srcBase = src.ptr<float>(0);
+#if defined(_MSC_VER)
+#define LFSTAB_RESTRICT __restrict
+#elif defined(__GNUC__) || defined(__clang__)
+#define LFSTAB_RESTRICT __restrict__
+#else
+#define LFSTAB_RESTRICT
+#endif
+
+    const float* const LFSTAB_RESTRICT srcBase = src.ptr<float>(0);
     const size_t srcRowFloats = src.step[0] / sizeof(float);
     const unsigned uMaxX = static_cast<unsigned>(std::max(0, srcW - 1));
     const unsigned uMaxY = static_cast<unsigned>(std::max(0, srcH - 1));
 
     cv::parallel_for_(cv::Range(0, dstH), [&](const cv::Range& range) {
         for (int y = range.start; y < range.end; ++y) {
-            float* __restrict__ dstRow = dst.ptr<float>(y);
+            float* LFSTAB_RESTRICT dstRow = dst.ptr<float>(y);
             const float fyRow = static_cast<float>(y);
 
             float sxNum = fh01 * fyRow + fh02;
@@ -159,8 +167,8 @@ void fastWarpBilinear32fCpu(const cv::Mat& src,
 
                 const int dOff = x * 4;
                 if (static_cast<unsigned>(ix) < uMaxX && static_cast<unsigned>(iy) < uMaxY) {
-                    const float* __restrict__ r0 = srcBase + static_cast<size_t>(iy) * srcRowFloats + static_cast<size_t>(ix) * 4;
-                    const float* __restrict__ r1 = r0 + srcRowFloats;
+                    const float* LFSTAB_RESTRICT r0 = srcBase + static_cast<size_t>(iy) * srcRowFloats + static_cast<size_t>(ix) * 4;
+                    const float* LFSTAB_RESTRICT r1 = r0 + srcRowFloats;
                     dstRow[dOff + 0] = r0[0] * w00 + r0[4] * w10 + r1[0] * w01 + r1[4] * w11;
                     dstRow[dOff + 1] = r0[1] * w00 + r0[5] * w10 + r1[1] * w01 + r1[5] * w11;
                     dstRow[dOff + 2] = r0[2] * w00 + r0[6] * w10 + r1[2] * w01 + r1[6] * w11;

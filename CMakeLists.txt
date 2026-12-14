@@ -94,7 +94,7 @@ else()
 endif()
 
 if(MSVC)
-    target_compile_options(LightFlowStabilizer PRIVATE /O2 /W3 /EHsc /DNOMINMAX)
+    target_compile_options(LightFlowStabilizer PRIVATE /O2 /W3 /EHsc /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS)
 else()
     target_compile_options(LightFlowStabilizer PRIVATE
         -O3
