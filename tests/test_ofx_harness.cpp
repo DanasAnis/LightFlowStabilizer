@@ -1204,6 +1204,84 @@ int main(int argc, char** argv) {
         plug->mainEntry(kOfxActionDestroyInstance, instU.get(), nullptr, nullptr);
     }
 
+    // ------------------------------------------------------------------------
+    // TEST 8: Interactive Manual Zoom Smoothness & UI Metadata Polish
+    // Verifies O(1) Manual Zoom dragging with Zoom=Off never mutates statusMsg
+    // mid-drag, never flashes raw source, and maintains clean short UI labels.
+    // ------------------------------------------------------------------------
+    {
+        gSim.srcFrames = generateShakyClip32f(640, 360, 24, true, false, false, false);
+        auto instM = makeInstance();
+
+        // Check statusMsg EvaluateOnChange == 0
+        int statusEval = -1;
+        propGetInt(&instM->paramSet.params["statusMsg"]->props, kOfxParamPropEvaluateOnChange, 0, &statusEval);
+        if (statusEval != 0) {
+            std::cerr << "FAIL [Test 8a]: statusMsg EvaluateOnChange should be 0, got " << statusEval << "\n";
+            return 1;
+        }
+
+        // Verify shortened non-truncated UI labels
+        auto checkLabel = [&](const char* name, const char* expected) {
+            char* lbl = nullptr;
+            propGetString(&instM->paramSet.params[name]->props, kOfxPropLabel, 0, &lbl);
+            if (!lbl || std::strcmp(lbl, expected) != 0) {
+                std::cerr << "FAIL [Test 8b]: param " << name << " label mismatch: got '"
+                          << (lbl ? lbl : "(null)") << "', expected '" << expected << "'\n";
+                std::exit(1);
+            }
+        };
+        checkLabel("croppingRatio", "Crop Ratio");
+        checkLabel("manualZoom", "Manual Zoom");
+        checkLabel("rollingShutter", "Roll Shutter");
+        checkLabel("centerMask", "Center Mask");
+        checkLabel("splitWipe", "Split Wipe");
+
+        // Analyze clip, switch to Similarity + Zoom Off (Manual Only), sweep Manual Zoom 0 -> 25%
+        clickButton(*instM, "analyzeBtn", 0.0);
+        instM->paramSet.params["mode"]->intVal = 1;       // Similarity
+        instM->paramSet.params["zoomMode"]->intVal = 2;   // Off (Manual Only)
+        instM->paramSet.params["pathSolver"]->intVal = 1; // Zero-Phase Gaussian
+        instM->paramSet.params["resampleQuality"]->intVal = 3; // Bilinear preview
+        const std::string statusBefore = instM->paramSet.params["statusMsg"]->strVal;
+
+        cv::Mat rawRef = gSim.srcFrames[12];
+        cv::Mat prevFrame;
+        for (int s = 0; s <= 10; ++s) {
+            double mz = static_cast<double>(s) * 2.5; // 0.0 .. 25.0%
+            instM->paramSet.params["manualZoom"]->doubleVal = mz;
+
+            OfxPropertySetStruct chgArgs;
+            propSetString(&chgArgs, kOfxPropName, 0, "manualZoom");
+            propSetString(&chgArgs, kOfxPropChangeReason, 0, kOfxChangeUserEdited);
+            propSetDouble(&chgArgs, kOfxPropTime, 0, 12.0);
+            plug->mainEntry(kOfxActionInstanceChanged, instM.get(), &chgArgs, nullptr);
+
+            if (instM->paramSet.params["statusMsg"]->strVal != statusBefore) {
+                std::cerr << "FAIL [Test 8c]: statusMsg was mutated during Manual Zoom drag!\n";
+                return 1;
+            }
+
+            cv::Mat out = renderOne(*instM, 12);
+            if (s > 0) {
+                cv::Mat dRaw, dPrev;
+                cv::absdiff(out, rawRef, dRaw);
+                cv::absdiff(out, prevFrame, dPrev);
+                double madRaw = cv::mean(dRaw)[0];
+                double madPrev = cv::mean(dPrev)[0];
+                if (madRaw < 0.005 || madPrev < 0.001) {
+                    std::cerr << "FAIL [Test 8d]: Manual Zoom step " << mz
+                              << "% fell back to raw or failed to zoom! madRaw=" << madRaw
+                              << " madPrev=" << madPrev << "\n";
+                    return 1;
+                }
+            }
+            prevFrame = std::move(out);
+        }
+        std::cout << "[PASS] Test 8: Interactive Manual Zoom O(1) smoothness, zero status-mutation mid-drag, and clean short labels\n";
+        plug->mainEntry(kOfxActionDestroyInstance, instM.get(), nullptr, nullptr);
+    }
+
     plug->mainEntry(kOfxActionDestroyInstance, instA.get(), nullptr, nullptr);
     plug->mainEntry(kOfxActionUnload, nullptr, nullptr, nullptr);
 #ifdef _WIN32

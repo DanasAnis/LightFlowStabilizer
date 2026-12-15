@@ -112,7 +112,6 @@ struct SolveCacheKey {
     int smoothMilli{0};
     int strengthMilli{0};
     int cropMilli{0};
-    int manualZoomMilli{0};
     int rollingShutterMilli{0};
     int aspectMilli{0};
 
@@ -125,11 +124,26 @@ struct SolveCacheKey {
                smoothMilli == o.smoothMilli &&
                strengthMilli == o.strengthMilli &&
                cropMilli == o.cropMilli &&
-               manualZoomMilli == o.manualZoomMilli &&
                rollingShutterMilli == o.rollingShutterMilli &&
                aspectMilli == o.aspectMilli;
     }
 };
+
+// Apply Manual Zoom (%) directly to a single solved frame in O(1) without re-solving the clip.
+// Mathematically identical to PathSolver's manualZoom multiplication, but executes in ~100 ns
+// so interactive slider drags never stall the render thread or trigger full-clip re-solves.
+inline void applyManualZoomToFrame(SolvedFrame& sf, double manualZoomPct) {
+    const double mZoom = 1.0 + std::max(0.0, manualZoomPct) / 100.0;
+    if (mZoom <= 1.000001) return;
+    const double invMZ = 1.0 / mZoom;
+    sf.appliedZoom *= mZoom;
+    const cv::Matx33d invZoomMat(
+        invMZ, 0.0, 0.0,
+        0.0, invMZ, 0.0,
+        0.0, 0.0, 1.0
+    );
+    sf.invWarpNorm = normalizeH22(sf.invWarpNorm * invZoomMat);
+}
 
 struct PluginInstanceData {
     std::mutex mtx;
@@ -137,6 +151,7 @@ struct PluginInstanceData {
     // Analyzed motion data
     TrajectoryBlob blob;
     std::string lastDecodedPayload;
+    int lastDecodedRev{-1};
     uint64_t trajectoryVersion{0};
     bool hasMotion{false};
     bool dirtyMotionParam{false};
@@ -267,13 +282,16 @@ void setStringParamSafe(OfxParamSetHandle pSet, const char* name, const std::str
     }
 }
 
-void bumpRevisionParam(OfxParamSetHandle pSet) {
+int bumpRevisionParam(OfxParamSetHandle pSet) {
     OfxParamHandle h = nullptr;
     if (gParamSuite->paramGetHandle(pSet, kParamAnalysisRev, &h, nullptr) == kOfxStatOK && h) {
         int rev = 0;
         gParamSuite->paramGetValue(h, &rev);
-        gParamSuite->paramSetValue(h, rev + 1);
+        const int nextRev = rev + 1;
+        gParamSuite->paramSetValue(h, nextRev);
+        return nextRev;
     }
+    return -1;
 }
 
 int proxyWidthFromChoice(int choice) {
@@ -494,7 +512,7 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
             if (doneFrames >= 4 && elapsedSec > 0.2) {
                 double remSec = (elapsedSec / static_cast<double>(doneFrames)) * static_cast<double>(span - doneFrames);
                 if (remSec >= 1.0) {
-                    lbl << " - ~" << static_cast<int>(std::ceil(remSec)) << "s left";
+                    lbl << " " << static_cast<int>(std::ceil(remSec)) << "s left";
                 }
             }
             if (!nativeProgress.update(frac, lbl.str())) {
@@ -611,7 +629,11 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
         OfxParamSetHandle pSet = nullptr;
         if (gEffectSuite->getParamSet(instance, &pSet) == kOfxStatOK && pSet) {
             setStringParamSafe(pSet, kParamMotionData, encoded);
-            bumpRevisionParam(pSet);
+            const int newRev = bumpRevisionParam(pSet);
+            if (newRev >= 0) {
+                std::lock_guard<std::mutex> lk(inst->mtx);
+                inst->lastDecodedRev = newRev;
+            }
         }
     }
 
@@ -635,15 +657,14 @@ SolveSettings readSolveSettings(OfxParamSetHandle pSet, double time, double aspe
 
 SolveCacheKey makeSolveKey(uint64_t trajVer, const SolveSettings& s) {
     SolveCacheKey k;
-    k.trajectoryVersion = trajVer;
-    k.mode              = static_cast<int>(s.mode);
-    k.solver            = static_cast<int>(s.solver);
-    k.zoomMode          = static_cast<int>(s.zoomMode);
-    k.cameraLock        = s.cameraLock;
-    k.smoothMilli       = static_cast<int>(std::llround(s.smooth * 1000.0));
-    k.strengthMilli     = static_cast<int>(std::llround(s.strength * 1000.0));
-    k.cropMilli         = static_cast<int>(std::llround(s.croppingRatio * 1000.0));
-    k.manualZoomMilli     = static_cast<int>(std::llround(s.manualZoomPct * 1000.0));
+    k.trajectoryVersion   = trajVer;
+    k.mode                = static_cast<int>(s.mode);
+    k.solver              = static_cast<int>(s.solver);
+    k.zoomMode            = static_cast<int>(s.zoomMode);
+    k.cameraLock          = s.cameraLock;
+    k.smoothMilli         = static_cast<int>(std::llround(s.smooth * 1000.0));
+    k.strengthMilli       = static_cast<int>(std::llround(s.strength * 1000.0));
+    k.cropMilli           = static_cast<int>(std::llround(s.croppingRatio * 1000.0));
     k.rollingShutterMilli = static_cast<int>(std::llround(s.rollingShutter * 1000.0));
     k.aspectMilli         = static_cast<int>(std::llround(s.aspectRatio * 1000.0));
     return k;
@@ -847,8 +868,9 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-    // EvaluateOnChange = 1 ensures Lightworks immediately redraws the paused viewer when Stabilize finishes!
-    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
+    // Keep EvaluateOnChange = 0 so status text updates never abort/invalidate interactive renders;
+    // Stabilize and Reset explicitly trigger viewer redraws via kParamAnalysisRev.
+    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
 
     // 2. Core Stabilization Controls
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
@@ -875,7 +897,7 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    defineDouble(kParamCroppingRatio, "Cropping Ratio",
+    defineDouble(kParamCroppingRatio, "Crop Ratio",
                  "Higher values preserve more original frame (less zoom); lower values allow stronger correction on big jolts",
                  0.50, 0.0, 1.0, 0.0, 1.0, false);
 
@@ -919,11 +941,11 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    defineDouble(kParamManualZoom, "Manual Zoom (%)",
+    defineDouble(kParamManualZoom, "Manual Zoom",
                  "Optional additional zoom percentage on top of Auto-Zoom",
                  0.0, 0.0, 50.0, 0.0, 25.0, true);
 
-    defineDouble(kParamRollingShutter, "Rolling Shutter Dewarp",
+    defineDouble(kParamRollingShutter, "Roll Shutter",
                  "Compensates CMOS sensor jello/skew wobble on mirrorless cameras & phones (0 = off, 0.35-0.65 typical)",
                  0.0, 0.0, 1.0, 0.0, 1.0, false);
 
@@ -947,11 +969,11 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
-    defineDouble(kParamCenterMask, "Center Subject Mask",
+    defineDouble(kParamCenterMask, "Center Mask",
                  "Exclude central fraction of frame from tracking (helpful for large moving foreground subjects)",
                  0.0, 0.0, 0.7, 0.0, 0.7, false);
 
-    defineDouble(kParamSplitWipe, "Compare Split Wipe",
+    defineDouble(kParamSplitWipe, "Split Wipe",
                  "Drag left to compare Stabilized (left) vs Original (right)",
                  1.0, 0.0, 1.0, 0.0, 1.0, true);
 
@@ -993,6 +1015,7 @@ OfxStatus actionCreateInstance(OfxImageEffectHandle instance) {
             if (TrajectoryCodec::decode(payload, decoded)) {
                 data->blob = std::move(decoded);
                 data->lastDecodedPayload = std::move(payload);
+                data->lastDecodedRev = getIntParam(pSet, kParamAnalysisRev, 0.0, 0);
                 data->trajectoryVersion = 1;
                 data->hasMotion = true;
             }
@@ -1072,6 +1095,14 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
     gPropSuite->propGetString(inArgs, kOfxPropName, 0, &paramName);
     if (!paramName) return kOfxStatReplyDefault;
 
+    char* changeReason = nullptr;
+    if (gPropSuite->propGetString(inArgs, kOfxPropChangeReason, 0, &changeReason) == kOfxStatOK && changeReason) {
+        if (std::strcmp(changeReason, kOfxChangePluginEdited) == 0 ||
+            std::strcmp(changeReason, kOfxChangeTime) == 0) {
+            return kOfxStatOK;
+        }
+    }
+
     PluginInstanceData* inst = getInstanceData(instance);
     if (!inst) return kOfxStatReplyDefault;
 
@@ -1108,6 +1139,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
             }
             if (ok) {
                 SolveSettings ss = readSolveSettings(pSet, curTime, inst->blob.aspectRatio);
+                ss.manualZoomPct = 0.0;
                 SolvedTrajectory solved = PathSolver::solve(inst->blob.steps, ss);
                 std::string summary = formatStatusSummary(solved, ss.mode, false);
                 {
@@ -1118,6 +1150,11 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
                     inst->statusText = summary;
                 }
                 setStringParamSafe(pSet, kParamStatus, summary);
+                const int newRev = bumpRevisionParam(pSet);
+                if (newRev >= 0) {
+                    std::lock_guard<std::mutex> lk(inst->mtx);
+                    inst->lastDecodedRev = newRev;
+                }
                 return kOfxStatOK;
             }
         }
@@ -1144,6 +1181,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
             std::lock_guard<std::mutex> lk(inst->mtx);
             inst->blob.steps.clear();
             inst->lastDecodedPayload.clear();
+            inst->lastDecodedRev = -1;
             inst->trajectoryVersion++;
             inst->hasMotion = false;
             inst->hasSolved = false;
@@ -1161,17 +1199,14 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         return kOfxStatOK;
     }
 
-    // If user changes Mode / Smooth / Strength / Cropping / CameraLock / Zoom after analysis,
-    // immediately update the Status summary in real time!
+    // Update the Status summary on discrete mode/zoom/solver switches only.
+    // Continuous sliders (Manual Zoom, Smooth, Strength, Crop Ratio, Roll Shutter) are applied
+    // lazily in actionRender without mutating host parameters mid-drag, preventing interactive
+    // render cancellations / viewer flicker in Lightworks!
     if (std::strcmp(paramName, kParamMode) == 0 ||
         std::strcmp(paramName, kParamCameraLock) == 0 ||
         std::strcmp(paramName, kParamZoomMode) == 0 ||
-        std::strcmp(paramName, kParamCroppingRatio) == 0 ||
-        std::strcmp(paramName, kParamSmooth) == 0 ||
-        std::strcmp(paramName, kParamStrength) == 0 ||
-        std::strcmp(paramName, kParamPathSolver) == 0 ||
-        std::strcmp(paramName, kParamManualZoom) == 0 ||
-        std::strcmp(paramName, kParamRollingShutter) == 0) {
+        std::strcmp(paramName, kParamPathSolver) == 0) {
         bool hasM = false;
         double aspect = 16.0 / 9.0;
         {
@@ -1181,16 +1216,23 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         }
         if (hasM) {
             SolveSettings ss = readSolveSettings(pSet, curTime, aspect);
+            ss.manualZoomPct = 0.0;
             std::string summary;
+            bool changed = false;
             {
                 std::lock_guard<std::mutex> lk(inst->mtx);
                 inst->solved = PathSolver::solve(inst->blob.steps, ss);
                 inst->lastSolveKey = makeSolveKey(inst->trajectoryVersion, ss);
                 inst->hasSolved = true;
                 summary = formatStatusSummary(inst->solved, ss.mode, inst->streamingMode);
-                inst->statusText = summary;
+                if (summary != inst->statusText) {
+                    inst->statusText = summary;
+                    changed = true;
+                }
             }
-            setStringParamSafe(pSet, kParamStatus, summary);
+            if (changed) {
+                setStringParamSafe(pSet, kParamStatus, summary);
+            }
         }
         return kOfxStatOK;
     }
@@ -1218,19 +1260,29 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     if (!pSet) return kOfxStatFailed;
 
     // 1. Check if persistent motionData string param has updated data (e.g. Export clone / Undo / Project Load)
+    // Fast-path via integer analysisRevision avoids copying/comparing ~100KB motionData on every render tick!
     {
-        std::string payload = getStringParam(pSet, kParamMotionData);
-        std::lock_guard<std::mutex> lk(inst->mtx);
-        if (!payload.empty() && payload != inst->lastDecodedPayload) {
-            TrajectoryBlob decoded;
-            if (TrajectoryCodec::decode(payload, decoded)) {
-                inst->blob = std::move(decoded);
-                inst->lastDecodedPayload = std::move(payload);
-                inst->trajectoryVersion++;
-                inst->hasMotion = true;
-                inst->hasSolved = false;
-                inst->streamingMode = false;
-                inst->pendingRenderAnalysis = false;
+        const int curRev = getIntParam(pSet, kParamAnalysisRev, time, 0);
+        bool needCheckPayload = false;
+        {
+            std::lock_guard<std::mutex> lk(inst->mtx);
+            needCheckPayload = (!inst->hasMotion || curRev != inst->lastDecodedRev);
+        }
+        if (needCheckPayload) {
+            std::string payload = getStringParam(pSet, kParamMotionData);
+            std::lock_guard<std::mutex> lk(inst->mtx);
+            inst->lastDecodedRev = curRev;
+            if (!payload.empty() && payload != inst->lastDecodedPayload) {
+                TrajectoryBlob decoded;
+                if (TrajectoryCodec::decode(payload, decoded)) {
+                    inst->blob = std::move(decoded);
+                    inst->lastDecodedPayload = std::move(payload);
+                    inst->trajectoryVersion++;
+                    inst->hasMotion = true;
+                    inst->hasSolved = false;
+                    inst->streamingMode = false;
+                    inst->pendingRenderAnalysis = false;
+                }
             }
         }
     }
@@ -1278,14 +1330,16 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
     // Helper to resolve current frame transform cleanly (shared across CUDA / OpenGL / CPU paths)
     auto resolveFrame = [&](const SolveSettings& ss, SolvedFrame& outSolved, std::string& outHud) -> bool {
+        SolveSettings baseSs = ss;
+        baseSs.manualZoomPct = 0.0;
         std::lock_guard<std::mutex> lk(inst->mtx);
         if (inst->hasMotion && !inst->blob.steps.empty()) {
-            SolveCacheKey key = makeSolveKey(inst->trajectoryVersion, ss);
+            SolveCacheKey key = makeSolveKey(inst->trajectoryVersion, baseSs);
             if (!inst->hasSolved || !(inst->lastSolveKey == key)) {
-                inst->solved = PathSolver::solve(inst->blob.steps, ss);
+                inst->solved = PathSolver::solve(inst->blob.steps, baseSs);
                 inst->lastSolveKey = key;
                 inst->hasSolved = true;
-                inst->statusText = formatStatusSummary(inst->solved, ss.mode, inst->streamingMode);
+                inst->statusText = formatStatusSummary(inst->solved, baseSs.mode, inst->streamingMode);
             }
             outHud = inst->statusText;
             const auto& fMap = inst->solved.frames;
@@ -1298,14 +1352,10 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                     outSolved = (ub == fMap.end()) ? fMap.rbegin()->second : (--ub)->second;
                 }
             }
+            applyManualZoomToFrame(outSolved, ss.manualZoomPct);
             return true;
         }
-        if (ss.manualZoomPct > 0.001) {
-            const double z = 1.0 + ss.manualZoomPct / 100.0;
-            const double invZ = 1.0 / z;
-            outSolved.appliedZoom = z;
-            outSolved.invWarpNorm = cv::Matx33d(invZ, 0.0, 0.0, 0.0, invZ, 0.0, 0.0, 0.0, 1.0);
-        }
+        applyManualZoomToFrame(outSolved, ss.manualZoomPct);
         return false;
     };
 
@@ -1587,15 +1637,17 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     std::string hudSummary;
 
     {
+        SolveSettings baseSs = ss;
+        baseSs.manualZoomPct = 0.0;
         std::lock_guard<std::mutex> lk(inst->mtx);
         hasMotion = inst->hasMotion && !inst->blob.steps.empty();
         if (hasMotion) {
-            SolveCacheKey key = makeSolveKey(inst->trajectoryVersion, ss);
+            SolveCacheKey key = makeSolveKey(inst->trajectoryVersion, baseSs);
             if (!inst->hasSolved || !(inst->lastSolveKey == key)) {
-                inst->solved = PathSolver::solve(inst->blob.steps, ss);
+                inst->solved = PathSolver::solve(inst->blob.steps, baseSs);
                 inst->lastSolveKey = key;
                 inst->hasSolved = true;
-                inst->statusText = formatStatusSummary(inst->solved, ss.mode, inst->streamingMode);
+                inst->statusText = formatStatusSummary(inst->solved, baseSs.mode, inst->streamingMode);
             }
             hudSummary = inst->statusText;
 
@@ -1616,6 +1668,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                     }
                 }
             }
+            applyManualZoomToFrame(solvedFrame, ss.manualZoomPct);
         }
     }
 

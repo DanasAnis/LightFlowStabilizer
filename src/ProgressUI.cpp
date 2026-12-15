@@ -22,7 +22,6 @@ extern char** environ;
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <commctrl.h>
 #include <thread>
 #elif defined(__APPLE__)
 namespace lfstab {
@@ -45,12 +44,29 @@ struct NativeProgressDialog::Win32State {
     std::atomic<bool> ready{false};
     HWND hwnd{nullptr};
     HWND labelHwnd{nullptr};
-    HWND barHwnd{nullptr};
     HWND cancelHwnd{nullptr};
+    HBRUSH bgBrush{nullptr};
+    HFONT uiFont{nullptr};
+    RECT barRect{16, 48, 444, 68};
 
     static constexpr UINT kMsgUpdate = WM_APP + 1;
     static constexpr UINT kMsgClose  = WM_APP + 2;
     static constexpr int  kIdCancel  = 1001;
+
+    static void enableDarkTitleBar(HWND hWnd) {
+        HMODULE hDwm = LoadLibraryA("dwmapi.dll");
+        if (!hDwm) return;
+        using DwmSetAttrFn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+        auto fn = reinterpret_cast<DwmSetAttrFn>(GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+        if (fn) {
+            BOOL useDark = TRUE;
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+), fallback 19 (older Win10)
+            if (FAILED(fn(hWnd, 20, &useDark, sizeof(useDark)))) {
+                fn(hWnd, 19, &useDark, sizeof(useDark));
+            }
+        }
+        FreeLibrary(hDwm);
+    }
 
     static LRESULT CALLBACK wndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         auto* st = reinterpret_cast<Win32State*>(GetWindowLongPtrA(hWnd, GWLP_USERDATA));
@@ -58,6 +74,97 @@ struct NativeProgressDialog::Win32State {
             case WM_CREATE: {
                 auto* cs = reinterpret_cast<CREATESTRUCTA*>(lParam);
                 SetWindowLongPtrA(hWnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+                return 0;
+            }
+            case WM_ERASEBKGND: {
+                if (st && st->bgBrush) {
+                    HDC hdc = reinterpret_cast<HDC>(wParam);
+                    RECT rc{};
+                    GetClientRect(hWnd, &rc);
+                    FillRect(hdc, &rc, st->bgBrush);
+                    return 1;
+                }
+                break;
+            }
+            case WM_CTLCOLORSTATIC: {
+                if (st && st->bgBrush) {
+                    HDC hdc = reinterpret_cast<HDC>(wParam);
+                    SetTextColor(hdc, RGB(228, 232, 238));
+                    SetBkColor(hdc, RGB(28, 30, 35));
+                    return reinterpret_cast<LRESULT>(st->bgBrush);
+                }
+                break;
+            }
+            case WM_DRAWITEM: {
+                auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+                if (st && dis && dis->CtlID == static_cast<UINT>(kIdCancel)) {
+                    const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+                    const COLORREF fillCol = pressed ? RGB(74, 80, 94) : RGB(50, 54, 64);
+                    const COLORREF borderCol = pressed ? RGB(108, 118, 138) : RGB(78, 84, 98);
+
+                    HBRUSH fillBr = CreateSolidBrush(fillCol);
+                    HPEN pen = CreatePen(PS_SOLID, 1, borderCol);
+                    HGDIOBJ oldBr = SelectObject(dis->hDC, fillBr);
+                    HGDIOBJ oldPen = SelectObject(dis->hDC, pen);
+
+                    FillRect(dis->hDC, &dis->rcItem, st->bgBrush ? st->bgBrush : fillBr);
+                    RoundRect(dis->hDC, dis->rcItem.left, dis->rcItem.top,
+                              dis->rcItem.right, dis->rcItem.bottom, 6, 6);
+
+                    SelectObject(dis->hDC, oldPen);
+                    SelectObject(dis->hDC, oldBr);
+                    DeleteObject(pen);
+                    DeleteObject(fillBr);
+
+                    SetBkMode(dis->hDC, TRANSPARENT);
+                    SetTextColor(dis->hDC, RGB(236, 239, 244));
+                    HGDIOBJ oldFont = st->uiFont ? SelectObject(dis->hDC, st->uiFont) : nullptr;
+                    DrawTextA(dis->hDC, "Cancel", -1, &dis->rcItem,
+                              DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                    if (oldFont) SelectObject(dis->hDC, oldFont);
+                    return TRUE;
+                }
+                break;
+            }
+            case WM_PAINT: {
+                PAINTSTRUCT ps{};
+                HDC hdc = BeginPaint(hWnd, &ps);
+                if (st) {
+                    RECT rc{};
+                    GetClientRect(hWnd, &rc);
+                    if (st->bgBrush) {
+                        FillRect(hdc, &rc, st->bgBrush);
+                    }
+
+                    // Custom dark progress bar track + smooth accent fill
+                    const RECT& br = st->barRect;
+                    HBRUSH trackBr = CreateSolidBrush(RGB(44, 48, 56));
+                    HPEN borderPen = CreatePen(PS_SOLID, 1, RGB(68, 74, 88));
+                    HGDIOBJ oldBr = SelectObject(hdc, trackBr);
+                    HGDIOBJ oldPen = SelectObject(hdc, borderPen);
+                    RoundRect(hdc, br.left, br.top, br.right, br.bottom, 5, 5);
+                    SelectObject(hdc, oldPen);
+                    SelectObject(hdc, oldBr);
+                    DeleteObject(borderPen);
+                    DeleteObject(trackBr);
+
+                    const int pct = std::clamp(st->pendingPct.load(), 0, 100);
+                    const int innerW = std::max(0, static_cast<int>(br.right - br.left) - 2);
+                    const int fillW = (innerW * pct) / 100;
+                    if (fillW > 0) {
+                        HBRUSH fillBr = CreateSolidBrush(RGB(54, 148, 238));
+                        HPEN fillPen = CreatePen(PS_SOLID, 1, RGB(54, 148, 238));
+                        HGDIOBJ oBr2 = SelectObject(hdc, fillBr);
+                        HGDIOBJ oPen2 = SelectObject(hdc, fillPen);
+                        RoundRect(hdc, br.left + 1, br.top + 1,
+                                  br.left + 1 + fillW, br.bottom - 1, 4, 4);
+                        SelectObject(hdc, oPen2);
+                        SelectObject(hdc, oBr2);
+                        DeleteObject(fillPen);
+                        DeleteObject(fillBr);
+                    }
+                }
+                EndPaint(hWnd, &ps);
                 return 0;
             }
             case WM_COMMAND:
@@ -73,13 +180,11 @@ struct NativeProgressDialog::Win32State {
                 return 0;
             case kMsgUpdate:
                 if (st) {
-                    if (st->barHwnd) {
-                        SendMessageA(st->barHwnd, PBM_SETPOS, static_cast<WPARAM>(st->pendingPct.load()), 0);
-                    }
                     if (st->labelHwnd) {
                         std::lock_guard<std::mutex> lk(st->textMtx);
                         SetWindowTextA(st->labelHwnd, st->pendingText.c_str());
                     }
+                    InvalidateRect(hWnd, &st->barRect, FALSE);
                 }
                 return 0;
             case kMsgClose:
@@ -366,72 +471,109 @@ bool NativeProgressDialog::start(const std::string& title, const std::string& in
     win32_ = std::make_unique<Win32State>();
     win32_->pendingText = initialText;
 
-    Win32State* st = win32_.get();
-    win32_->uiThread = std::thread([st, title, initialText]() {
-        INITCOMMONCONTROLSEX icc{};
-        icc.dwSize = sizeof(icc);
-        icc.dwICC = ICC_PROGRESS_CLASS;
-        InitCommonControlsEx(&icc);
+    // Capture cursor position immediately on the calling thread (right after clicking Stabilize)
+    // so multi-monitor positioning opens directly underneath the Stabilize button on the active display.
+    POINT cursorPt{0, 0};
+    const bool hasCursor = (GetCursorPos(&cursorPt) != 0);
 
+    Win32State* st = win32_.get();
+    win32_->uiThread = std::thread([st, title, initialText, cursorPt, hasCursor]() {
         HINSTANCE hInst = GetModuleHandleA(nullptr);
-        const char* clsName = "LightFlowProgressWndClass";
+        const char* clsName = "LightFlowProgressDarkWndClass";
         WNDCLASSA wc{};
         wc.lpfnWndProc = Win32State::wndProc;
         wc.hInstance = hInst;
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        wc.hbrBackground = nullptr;
         wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
         wc.lpszClassName = clsName;
         RegisterClassA(&wc);
 
-        const int winW = 460;
-        const int winH = 148;
-        const int scrW = GetSystemMetrics(SM_CXSCREEN);
-        const int scrH = GetSystemMetrics(SM_CYSCREEN);
-        const int posX = std::max(0, (scrW - winW) / 2);
-        const int posY = std::max(0, (scrH - winH) / 2);
+        st->bgBrush = CreateSolidBrush(RGB(28, 30, 35));
+        st->uiFont = CreateFontA(
+            -14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI"
+        );
+        HFONT activeFont = st->uiFont ? st->uiFont
+                                      : reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+
+        const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+        const DWORD exStyle = WS_EX_TOPMOST | WS_EX_DLGMODALFRAME;
+        const int clientW = 460;
+        const int clientH = 122;
+        RECT adj{0, 0, clientW, clientH};
+        AdjustWindowRectEx(&adj, style, FALSE, exStyle);
+        const int winW = adj.right - adj.left;
+        const int winH = adj.bottom - adj.top;
+
+        int posX = 0;
+        int posY = 0;
+        if (hasCursor) {
+            RECT workArea{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+            HMONITOR hMon = MonitorFromPoint(cursorPt, MONITOR_DEFAULTTONEAREST);
+            if (hMon) {
+                MONITORINFO mi{};
+                mi.cbSize = sizeof(mi);
+                if (GetMonitorInfoA(hMon, &mi)) {
+                    workArea = mi.rcWork;
+                }
+            }
+            posX = cursorPt.x - winW / 2;
+            posY = cursorPt.y + 28;
+            if (posY + winH > workArea.bottom - 12) {
+                posY = cursorPt.y - winH - 24;
+            }
+            const int minX = workArea.left + 12;
+            const int maxX = std::max(minX, static_cast<int>(workArea.right) - winW - 12);
+            const int minY = workArea.top + 12;
+            const int maxY = std::max(minY, static_cast<int>(workArea.bottom) - winH - 12);
+            posX = std::clamp(posX, minX, maxX);
+            posY = std::clamp(posY, minY, maxY);
+        } else {
+            const int scrW = GetSystemMetrics(SM_CXSCREEN);
+            const int scrH = GetSystemMetrics(SM_CYSCREEN);
+            posX = std::max(0, (scrW - winW) / 2);
+            posY = std::max(0, (scrH - winH) / 2);
+        }
+
+        st->barRect = {18, 48, clientW - 18, 66};
 
         st->hwnd = CreateWindowExA(
-            WS_EX_TOPMOST | WS_EX_DLGMODALFRAME,
+            exStyle,
             clsName,
             title.c_str(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            style,
             posX, posY, winW, winH,
             nullptr, nullptr, hInst, st
         );
 
         if (!st->hwnd) {
+            if (st->uiFont) { DeleteObject(st->uiFont); st->uiFont = nullptr; }
+            if (st->bgBrush) { DeleteObject(st->bgBrush); st->bgBrush = nullptr; }
             st->ready.store(true);
             return;
         }
 
-        HFONT guiFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        Win32State::enableDarkTitleBar(st->hwnd);
 
         st->labelHwnd = CreateWindowExA(
             0, "STATIC", initialText.c_str(),
-            WS_CHILD | WS_VISIBLE | SS_LEFT,
-            16, 14, winW - 44, 24,
-            st->hwnd, nullptr, hInst, nullptr
-        );
-        st->barHwnd = CreateWindowExA(
-            0, PROGRESS_CLASSA, nullptr,
-            WS_CHILD | WS_VISIBLE | PBS_SMOOTH,
-            16, 44, winW - 44, 22,
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
+            18, 18, clientW - 36, 22,
             st->hwnd, nullptr, hInst, nullptr
         );
         st->cancelHwnd = CreateWindowExA(
             0, "BUTTON", "Cancel",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            winW - 118, 76, 90, 26,
+            WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
+            clientW - 108, 82, 90, 28,
             st->hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(Win32State::kIdCancel)),
             hInst, nullptr
         );
 
-        if (guiFont) {
-            SendMessageA(st->labelHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(guiFont), TRUE);
-            SendMessageA(st->cancelHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(guiFont), TRUE);
+        if (activeFont) {
+            SendMessageA(st->labelHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(activeFont), TRUE);
+            SendMessageA(st->cancelHwnd, WM_SETFONT, reinterpret_cast<WPARAM>(activeFont), TRUE);
         }
-        SendMessageA(st->barHwnd, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-        SendMessageA(st->barHwnd, PBM_SETPOS, 0, 0);
 
         ShowWindow(st->hwnd, SW_SHOW);
         UpdateWindow(st->hwnd);
@@ -443,6 +585,8 @@ bool NativeProgressDialog::start(const std::string& title, const std::string& in
             DispatchMessageA(&msg);
         }
         st->hwnd = nullptr;
+        if (st->uiFont) { DeleteObject(st->uiFont); st->uiFont = nullptr; }
+        if (st->bgBrush) { DeleteObject(st->bgBrush); st->bgBrush = nullptr; }
     });
 
     backend_ = Backend::Win32;

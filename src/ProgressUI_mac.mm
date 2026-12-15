@@ -66,7 +66,39 @@ void* macProgressStart(const std::string& title, const std::string& initialText)
             [panel setTitle:[NSString stringWithUTF8String:title.c_str()]];
             [panel setFloatingPanel:YES];
             [panel setReleasedWhenClosed:NO];
-            [panel center];
+            [panel setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
+
+            // Position slightly below the mouse cursor on the active display (multi-monitor aware)
+            NSPoint mouseLoc = [NSEvent mouseLocation];
+            NSScreen* targetScreen = [NSScreen mainScreen];
+            for (NSScreen* scr in [NSScreen screens]) {
+                if (NSPointInRect(mouseLoc, [scr frame])) {
+                    targetScreen = scr;
+                    break;
+                }
+            }
+            if (targetScreen) {
+                NSRect vis = [targetScreen visibleFrame];
+                NSRect wf = [panel frame];
+                CGFloat x = mouseLoc.x - wf.size.width * 0.5;
+                CGFloat y = mouseLoc.y - wf.size.height - 28.0;
+                if (y < vis.origin.y + 12.0) {
+                    y = mouseLoc.y + 24.0;
+                }
+                CGFloat minX = vis.origin.x + 12.0;
+                CGFloat maxX = vis.origin.x + vis.size.width - wf.size.width - 12.0;
+                CGFloat minY = vis.origin.y + 12.0;
+                CGFloat maxY = vis.origin.y + vis.size.height - wf.size.height - 12.0;
+                if (maxX < minX) maxX = minX;
+                if (maxY < minY) maxY = minY;
+                if (x < minX) x = minX;
+                if (x > maxX) x = maxX;
+                if (y < minY) y = minY;
+                if (y > maxY) y = maxY;
+                [panel setFrameOrigin:NSMakePoint(x, y)];
+            } else {
+                [panel center];
+            }
 
             NSView* content = [panel contentView];
 
