@@ -316,7 +316,10 @@ int runCommandCapture(const std::vector<std::string>& args, std::string* outStdo
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-bool spawnStdinPipeProcess(const std::vector<std::string>& args, int& outStdinFd, int& outPid) {
+bool spawnStdinPipeProcess(const std::vector<std::string>& args,
+                           int& outStdinFd,
+                           int& outPid,
+                           const std::vector<std::string>& envOverrides = {}) {
     int sockFd[2] = {-1, -1};
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockFd) != 0) return false;
 
@@ -340,8 +343,47 @@ bool spawnStdinPipeProcess(const std::vector<std::string>& args, int& outStdinFd
     }
     argv.push_back(nullptr);
 
+    // Build child environment cleanly without mutating host process environment
+    std::vector<std::string> envStorage;
+    std::vector<char*> envp;
+    char** spawnEnv = environ;
+    if (!envOverrides.empty()) {
+        std::vector<std::string> overrideKeys;
+        overrideKeys.reserve(envOverrides.size());
+        for (const auto& kv : envOverrides) {
+            size_t eq = kv.find('=');
+            if (eq != std::string::npos) {
+                overrideKeys.push_back(kv.substr(0, eq + 1));
+            }
+        }
+        if (environ) {
+            for (char** ep = environ; *ep != nullptr; ++ep) {
+                std::string entry(*ep);
+                bool replaced = false;
+                for (const auto& k : overrideKeys) {
+                    if (entry.compare(0, k.size(), k) == 0) {
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) {
+                    envStorage.push_back(std::move(entry));
+                }
+            }
+        }
+        for (const auto& kv : envOverrides) {
+            envStorage.push_back(kv);
+        }
+        envp.reserve(envStorage.size() + 1);
+        for (auto& s : envStorage) {
+            envp.push_back(const_cast<char*>(s.c_str()));
+        }
+        envp.push_back(nullptr);
+        spawnEnv = envp.data();
+    }
+
     pid_t pid = -1;
-    int spRes = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    int spRes = posix_spawn(&pid, argv[0], &actions, nullptr, argv.data(), spawnEnv);
     posix_spawn_file_actions_destroy(&actions);
     if (devNull >= 0) close(devNull);
     close(sockFd[0]);
@@ -354,6 +396,337 @@ bool spawnStdinPipeProcess(const std::vector<std::string>& args, int& outStdinFd
     outStdinFd = sockFd[1];
     outPid = static_cast<int>(pid);
     return true;
+}
+
+// Isolated dark-themed cursor-relative Linux progress dialog (GTK3 primary, Tkinter fallback).
+// Runs in a separate child process so it never touches Lightworks' GUI/X11/OpenGL threads,
+// and uses X11/XWayland pointer coordinates so it opens directly below the Stabilize button
+// on multi-monitor desktops (KDE Wayland, GNOME Wayland, X11, XFCE, etc.).
+static const char* kLinuxDarkProgressScript = R"PY(
+import os, sys
+
+TITLE = sys.argv[1] if len(sys.argv) > 1 else "LightFlow Stabilizer"
+INIT_TEXT = sys.argv[2] if len(sys.argv) > 2 else "Analyzing optical flow..."
+WIN_W, WIN_H = 460, 126
+
+def run_gtk():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, Gdk, GLib
+
+    css = b"""
+    window {
+        background-color: #1c1e23;
+        border: 1px solid #3c4250;
+    }
+    .lf-header {
+        background-color: #252830;
+        border-bottom: 1px solid #323744;
+        padding: 6px 12px;
+    }
+    .lf-title {
+        color: #e4e8ee;
+        font-weight: 600;
+        font-size: 12px;
+    }
+    .lf-close {
+        background-image: none;
+        background-color: transparent;
+        color: #9aa2b1;
+        border: none;
+        box-shadow: none;
+        padding: 0 6px;
+        min-height: 20px;
+        min-width: 20px;
+        font-size: 14px;
+    }
+    .lf-close:hover {
+        color: #ffffff;
+        background-color: #3a3f4d;
+        border-radius: 4px;
+    }
+    .lf-status {
+        color: #dce0e8;
+        font-size: 12.5px;
+    }
+    progressbar trough {
+        background-color: #2c3038;
+        border: 1px solid #444a58;
+        border-radius: 5px;
+        min-height: 16px;
+    }
+    progressbar progress {
+        background-image: none;
+        background-color: #3694ee;
+        border-radius: 4px;
+        min-height: 14px;
+    }
+    .lf-cancel {
+        background-image: none;
+        background-color: #323640;
+        color: #eceff4;
+        border: 1px solid #4e5462;
+        border-radius: 5px;
+        box-shadow: none;
+        padding: 4px 16px;
+        font-size: 12px;
+    }
+    .lf-cancel:hover {
+        background-color: #3e4452;
+        border-color: #626a7c;
+    }
+    .lf-cancel:active {
+        background-color: #4a505e;
+    }
+    """
+    prov = Gtk.CssProvider()
+    prov.load_from_data(css)
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+    )
+
+    win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    win.set_title(TITLE)
+    win.set_default_size(WIN_W, WIN_H)
+    win.set_size_request(WIN_W, WIN_H)
+    win.set_resizable(False)
+    win.set_decorated(False)
+    win.set_keep_above(True)
+    win.set_skip_taskbar_hint(True)
+
+    # Position directly below the mouse cursor on the active monitor
+    try:
+        disp = Gdk.Display.get_default()
+        _, px, py = disp.get_default_seat().get_pointer().get_position()
+        mon = disp.get_monitor_at_point(px, py)
+        wa = mon.get_workarea() if mon else None
+        if wa and wa.width > 0 and wa.height > 0:
+            x = int(px - WIN_W // 2)
+            y = int(py + 28)
+            if y + WIN_H > wa.y + wa.height - 12:
+                y = int(py - WIN_H - 24)
+            min_x = wa.x + 12
+            max_x = max(min_x, wa.x + wa.width - WIN_W - 12)
+            min_y = wa.y + 12
+            max_y = max(min_y, wa.y + wa.height - WIN_H - 12)
+            x = max(min_x, min(x, max_x))
+            y = max(min_y, min(y, max_y))
+            win.move(x, y)
+    except Exception:
+        win.set_position(Gtk.WindowPosition.CENTER)
+
+    cancelled = [False]
+
+    def on_cancel(*_args):
+        cancelled[0] = True
+        Gtk.main_quit()
+
+    def on_key(_w, ev):
+        if ev.keyval == Gdk.KEY_Escape:
+            on_cancel()
+            return True
+        return False
+
+    win.connect("delete-event", lambda *a: (on_cancel(), False)[1])
+    win.connect("key-press-event", on_key)
+
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+    win.add(root)
+
+    # Draggable dark header bar
+    hdr_ev = Gtk.EventBox()
+    hdr_ev.get_style_context().add_class("lf-header")
+    hdr_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+    hdr_ev.add(hdr_box)
+    title_lbl = Gtk.Label(label=TITLE)
+    title_lbl.set_xalign(0.0)
+    title_lbl.get_style_context().add_class("lf-title")
+    hdr_box.pack_start(title_lbl, True, True, 0)
+    close_btn = Gtk.Button(label="\u00d7")
+    close_btn.get_style_context().add_class("lf-close")
+    close_btn.set_can_focus(False)
+    close_btn.connect("clicked", on_cancel)
+    hdr_box.pack_end(close_btn, False, False, 0)
+
+    def on_hdr_press(_w, ev):
+        if ev.button == 1:
+            win.begin_move_drag(ev.button, int(ev.x_root), int(ev.y_root), ev.time)
+        return False
+    hdr_ev.connect("button-press-event", on_hdr_press)
+    root.pack_start(hdr_ev, False, False, 0)
+
+    # Body
+    body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    body.set_margin_start(16)
+    body.set_margin_end(16)
+    body.set_margin_top(12)
+    body.set_margin_bottom(12)
+    root.pack_start(body, True, True, 0)
+
+    status_lbl = Gtk.Label(label=INIT_TEXT)
+    status_lbl.set_xalign(0.0)
+    status_lbl.set_ellipsize(3)
+    status_lbl.get_style_context().add_class("lf-status")
+    body.pack_start(status_lbl, False, False, 0)
+
+    bar = Gtk.ProgressBar()
+    bar.set_fraction(0.0)
+    body.pack_start(bar, False, False, 0)
+
+    btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+    cancel_btn = Gtk.Button(label="Cancel")
+    cancel_btn.get_style_context().add_class("lf-cancel")
+    cancel_btn.connect("clicked", on_cancel)
+    btn_row.pack_end(cancel_btn, False, False, 0)
+    body.pack_end(btn_row, False, False, 0)
+
+    os.set_blocking(sys.stdin.fileno(), False)
+    buf = [""]
+
+    def on_stdin(_src, cond):
+        if cond & GLib.IO_IN:
+            try:
+                chunk = os.read(sys.stdin.fileno(), 4096)
+            except BlockingIOError:
+                return True
+            if not chunk:
+                Gtk.main_quit()
+                return False
+            buf[0] += chunk.decode("utf-8", errors="replace")
+            while "\n" in buf[0]:
+                line, buf[0] = buf[0].split("\n", 1)
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("#"):
+                    status_lbl.set_text(line[1:])
+                else:
+                    try:
+                        pct = int(line)
+                        bar.set_fraction(max(0.0, min(1.0, pct / 100.0)))
+                        if pct >= 100:
+                            Gtk.main_quit()
+                            return False
+                    except ValueError:
+                        pass
+        if cond & (GLib.IO_HUP | GLib.IO_ERR):
+            Gtk.main_quit()
+            return False
+        return True
+
+    GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_stdin)
+    win.show_all()
+    Gtk.main()
+    sys.exit(1 if cancelled[0] else 0)
+
+def run_tk():
+    import queue, threading
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.overrideredirect(True)
+    root.attributes("-topmost", True)
+    root.configure(bg="#3c4250")
+
+    px, py = root.winfo_pointerxy()
+    sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+    x = max(12, min(px - WIN_W // 2, sw - WIN_W - 12))
+    y = py + 28
+    if y + WIN_H > sh - 12:
+        y = max(12, py - WIN_H - 24)
+    root.geometry(f"{WIN_W}x{WIN_H}+{x}+{y}")
+
+    inner = tk.Frame(root, bg="#1c1e23")
+    inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+    hdr = tk.Frame(inner, bg="#252830", height=28)
+    hdr.pack(fill="x")
+    tk.Label(hdr, text=TITLE, bg="#252830", fg="#e4e8ee", font=("Sans", 9, "bold")).pack(side="left", padx=10, pady=4)
+
+    cancelled = [False]
+    def on_cancel(*_a):
+        cancelled[0] = True
+        root.quit()
+
+    tk.Button(hdr, text="\u00d7", command=on_cancel, bg="#252830", fg="#9aa2b1",
+              activebackground="#3a3f4d", activeforeground="#ffffff",
+              bd=0, highlightthickness=0, padx=6).pack(side="right", padx=4)
+
+    status_var = tk.StringVar(value=INIT_TEXT)
+    tk.Label(inner, textvariable=status_var, bg="#1c1e23", fg="#dce0e8",
+             anchor="w", font=("Sans", 9)).pack(fill="x", padx=16, pady=(10, 6))
+
+    bar_w = WIN_W - 34
+    cv = tk.Canvas(inner, width=bar_w, height=16, bg="#2c3038",
+                   highlightthickness=1, highlightbackground="#444a58")
+    cv.pack(padx=16)
+    fill_rect = cv.create_rectangle(1, 1, 1, 15, fill="#3694ee", outline="")
+
+    tk.Button(inner, text="Cancel", command=on_cancel, bg="#323640", fg="#eceff4",
+              activebackground="#4a505e", activeforeground="#ffffff",
+              bd=1, relief="solid", highlightthickness=0, padx=14, pady=2).pack(side="right", padx=16, pady=8)
+
+    q = queue.Queue()
+    def reader():
+        for raw in sys.stdin:
+            q.put(raw.strip())
+        q.put(None)
+    threading.Thread(target=reader, daemon=True).start()
+
+    def poll():
+        try:
+            while True:
+                item = q.get_nowait()
+                if item is None:
+                    root.quit()
+                    return
+                if item.startswith("#"):
+                    status_var.set(item[1:])
+                else:
+                    try:
+                        pct = max(0, min(100, int(item)))
+                        cv.coords(fill_rect, 1, 1, 1 + int((bar_w - 2) * pct / 100.0), 15)
+                        if pct >= 100:
+                            root.quit()
+                            return
+                    except ValueError:
+                        pass
+        except queue.Empty:
+            pass
+        root.after(30, poll)
+
+    root.after(30, poll)
+    root.mainloop()
+    sys.exit(1 if cancelled[0] else 0)
+
+try:
+    run_gtk()
+except Exception:
+    run_tk()
+)PY";
+
+int detectLinuxDarkDialogSupport(const std::string& pythonPath) {
+    static int cached = -1; // -1 = unknown, 0 = unsupported, 1 = supported
+    if (cached >= 0) return cached;
+    if (pythonPath.empty()) {
+        cached = 0;
+        return 0;
+    }
+    int rc = runCommandCapture(
+        {pythonPath, "-c",
+         "ok=False\n"
+         "try:\n"
+         " import gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk; ok=True\n"
+         "except Exception:\n"
+         " try:\n"
+         "  import tkinter; ok=True\n"
+         " except Exception:\n"
+         "  pass\n"
+         "raise SystemExit(0 if ok else 1)\n"},
+        nullptr
+    );
+    cached = (rc == 0) ? 1 : 0;
+    return cached;
 }
 
 bool writeAllNoSigPipe(int fd, const std::string& data) {
@@ -394,9 +767,27 @@ bool NativeProgressDialog::start(const std::string& title, const std::string& in
         return false;
     }
 
+    const std::string pythonPath  = findInPath("python3");
     const std::string kdialogPath = findInPath("kdialog");
     const std::string zenityPath  = findInPath("zenity");
     const std::string yadPath     = findInPath("yad");
+
+    // Primary Linux dialog: sleek dark-themed floating progress card positioned directly
+    // below the mouse pointer on the active monitor (works on X11, KDE Wayland & GNOME Wayland).
+    if (detectLinuxDarkDialogSupport(pythonPath) == 1) {
+        std::vector<std::string> envOverrides;
+        const char* disp = std::getenv("DISPLAY");
+        if (disp && disp[0] != '\0') {
+            envOverrides.push_back("GDK_BACKEND=x11");
+        }
+        envOverrides.push_back("GTK_THEME=Adwaita:dark");
+        if (spawnStdinPipeProcess(
+                {pythonPath, "-c", kLinuxDarkProgressScript, title, initialText},
+                stdinFd_, childPid_, envOverrides)) {
+            backend_ = Backend::LinuxDark;
+            return true;
+        }
+    }
 
     std::string dbusTool = findInPath("qdbus6");
     if (dbusTool.empty()) dbusTool = findInPath("qdbus");
@@ -611,7 +1002,8 @@ bool NativeProgressDialog::update(double fraction, const std::string& statusText
     const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastUpdateTime_).count();
 
 #if defined(__linux__)
-    const int minIntervalMs = (backend_ == Backend::KDialog) ? 180 : 80;
+    const int minIntervalMs = (backend_ == Backend::KDialog) ? 180
+                            : (backend_ == Backend::LinuxDark ? 50 : 80);
     if (lastPct_ >= 0 && pct == lastPct_ && elapsedMs < minIntervalMs) {
         return true;
     }
@@ -622,7 +1014,7 @@ bool NativeProgressDialog::update(double fraction, const std::string& statusText
     lastPct_ = pct;
     lastUpdateTime_ = now;
 
-    if (backend_ == Backend::Zenity || backend_ == Backend::Yad) {
+    if (backend_ == Backend::LinuxDark || backend_ == Backend::Zenity || backend_ == Backend::Yad) {
         if (childPid_ > 0) {
             int st = 0;
             pid_t r = waitpid(static_cast<pid_t>(childPid_), &st, WNOHANG);
@@ -725,7 +1117,7 @@ bool NativeProgressDialog::update(double fraction, const std::string& statusText
 
 void NativeProgressDialog::finish() {
 #if defined(__linux__)
-    if (backend_ == Backend::Zenity || backend_ == Backend::Yad) {
+    if (backend_ == Backend::LinuxDark || backend_ == Backend::Zenity || backend_ == Backend::Yad) {
         if (stdinFd_ >= 0) {
             if (!cancelled_) {
                 writeAllNoSigPipe(stdinFd_, "100\n");

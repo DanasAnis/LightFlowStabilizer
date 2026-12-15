@@ -9,9 +9,9 @@
 namespace lfstab {
 
 // Cross-platform native progress dialog with live percentage, frame counter, ETA, and Cancel button.
-// - Linux:   KDE kdialog (D-Bus), GNOME/GTK zenity, or yad
-// - Windows: Built-in Win32 progress window running on its own responsive UI thread
-// - macOS:   Built-in Cocoa NSPanel + NSProgressIndicator (ProgressUI_mac.mm)
+// - Linux:   Built-in dark cursor-relative dialog (GTK3/Tk via isolated helper) with kdialog/zenity/yad fallback
+// - Windows: Built-in dark Win32 progress window running on its own responsive UI thread
+// - macOS:   Built-in dark Cocoa NSPanel + NSProgressIndicator (ProgressUI_mac.mm)
 // Gracefully becomes a no-op in headless sessions or when LIGHTFLOW_NO_GUI_PROGRESS=1.
 class NativeProgressDialog {
 public:
@@ -31,6 +31,7 @@ public:
 private:
     enum class Backend {
         None,
+        LinuxDark,
         Zenity,
         Yad,
         KDialog,

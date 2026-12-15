@@ -129,7 +129,7 @@ What `install.sh` does:
 - **Plugin doesn't appear in Lightworks after install:**
   Confirm `/usr/OFX/Plugins/LightFlowStabilizer.ofx.bundle/Contents/Linux-x86-64/LightFlowStabilizer.ofx` exists, close Lightworks, delete `~/Lightworks/Plug-Ins/OpenFxPluginCache.xml`, and relaunch Lightworks.
 - **No progress bar appears during analysis:**
-  Install `kdialog` (KDE) or `zenity` (GNOME/XFCE). Analysis still works normally without them—they only provide the floating progress dialog.
+  LightFlow uses a built-in dark progress dialog via Python (`python3-gi` / `python3-tk`) and falls back to `kdialog` (KDE) or `zenity` (GNOME/XFCE). Analysis still works normally without them—they only provide the floating progress dialog.
 - **Image looks slightly warped on a shot with objects very close to the camera:**
   Switch **Mode** from `Perspective` to `Similarity` or `Translation`.
 - **Re-analyzing after trimming or replacing a clip:**
