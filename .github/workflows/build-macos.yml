@@ -2,32 +2,40 @@ name: Build macOS OFX (Universal Standalone Static)
 
 on:
   push:
-    branches: [ main ]
     tags: [ 'v*' ]
-    paths-ignore:
-      - '.github/workflows/build-windows.yml'
-      - 'install_windows.bat'
-      - 'README.md'
-      - 'docs/**'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS runner pool'
+        required: false
+        default: 'macos-latest'
+        type: choice
+        options:
+          - macos-latest
+          - macos-15
+          - macos-15-intel
+
+concurrency:
+  group: macos-ofx-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
   build-macos-universal:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     env:
       OPENCV_VER: "4.10.0"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Cache static OpenCV (arm64 + x86_64)
         id: cache-opencv
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/opencv-static-x86_64
@@ -47,6 +55,7 @@ jobs:
             local EXTRA_FLAGS="$2"
             cmake -S "/tmp/opencv-${OPENCV_VER}" -B "/tmp/opencv-build-${ARCH}" \
               -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_SYSTEM_NAME=Darwin \
               -DCMAKE_OSX_ARCHITECTURES="${ARCH}" \
               -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
               -DCMAKE_INSTALL_PREFIX="${HOME}/opencv-static-${ARCH}" \
@@ -82,7 +91,7 @@ jobs:
             rm -rf "/tmp/opencv-build-${ARCH}"
           }
 
-          build_cv x86_64 "-DCMAKE_SYSTEM_PROCESSOR=x86_64"
+          build_cv x86_64 "-DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCV_ENABLE_INTRINSICS=ON -DCPU_BASELINE=SSE3 -DCPU_DISPATCH="
           build_cv arm64  "-DCMAKE_SYSTEM_PROCESSOR=arm64 -DCV_ENABLE_INTRINSICS=ON -DCPU_BASELINE=NEON -DCPU_DISPATCH="
           rm -rf /tmp/opencv.tar.gz "/tmp/opencv-${OPENCV_VER}"
 
@@ -90,25 +99,35 @@ jobs:
         run: |
           set -e
           NCPU="$(sysctl -n hw.ncpu)"
+          HOST_ARCH="$(uname -m)"
+          echo "Host architecture: ${HOST_ARCH}"
 
-          # 1. Native x86_64 build (with test harness)
+          TESTS_X86="OFF"
+          TESTS_ARM="OFF"
+          if [ "${HOST_ARCH}" = "x86_64" ]; then
+            TESTS_X86="ON"
+          else
+            TESTS_ARM="ON"
+          fi
+
+          # 1. Intel x86_64 build
           cmake -S . -B build-x86_64 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
             -DOpenCV_DIR="${HOME}/opencv-static-x86_64/lib/cmake/opencv4" \
             -DENABLE_NATIVE_OPT=OFF \
-            -DBUILD_TESTS=ON
+            -DBUILD_TESTS="${TESTS_X86}"
           cmake --build build-x86_64 -j"${NCPU}"
 
-          # 2. Cross-compiled Apple Silicon arm64 build
+          # 2. Apple Silicon arm64 build
           cmake -S . -B build-arm64 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
             -DOpenCV_DIR="${HOME}/opencv-static-arm64/lib/cmake/opencv4" \
             -DENABLE_NATIVE_OPT=OFF \
-            -DBUILD_TESTS=OFF
+            -DBUILD_TESTS="${TESTS_ARM}"
           cmake --build build-arm64 -j"${NCPU}"
 
           # 3. Combine into Universal 2 OFX bundle (Apple Silicon + Intel)
@@ -123,7 +142,11 @@ jobs:
         run: |
           set -e
           BUNDLE="build-universal/LightFlowStabilizer.ofx.bundle"
-          cat > "${BUNDLE}/Contents/Info.plist" << 'PLIST'
+          VER="1.1.2"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/v}"
+          fi
+          cat > "${BUNDLE}/Contents/Info.plist" << PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -141,9 +164,9 @@ jobs:
             <key>CFBundlePackageType</key>
             <string>BNDL</string>
             <key>CFBundleShortVersionString</key>
-            <string>1.1.1</string>
+            <string>${VER}</string>
             <key>CFBundleVersion</key>
-            <string>1.1.1</string>
+            <string>${VER}</string>
           </dict>
           </plist>
           PLIST
@@ -173,7 +196,8 @@ jobs:
         env:
           LIGHTFLOW_NO_GUI_PROGRESS: "1"
         run: |
-          ./build-x86_64/test_ofx_harness build-universal/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx
+          HOST_ARCH="$(uname -m)"
+          "./build-${HOST_ARCH}/test_ofx_harness" build-universal/LightFlowStabilizer.ofx.bundle/Contents/MacOS/LightFlowStabilizer.ofx
 
       - name: Package LightFlowStabilizer-macOS-Universal.zip
         run: |
@@ -188,13 +212,13 @@ jobs:
           ls -lh dist/LightFlowStabilizer-macOS-Universal.zip
 
       - name: Upload macOS Universal Release Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: LightFlowStabilizer-macOS-Universal
           path: dist/LightFlowStabilizer-macOS-Universal.zip
 
       - name: Attach macOS Universal zip to GitHub Release (on v* tag)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/LightFlowStabilizer-macOS-Universal.zip

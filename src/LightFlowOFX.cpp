@@ -487,6 +487,8 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
     cv::Mat anchorGray = prevGray.clone();
     std::vector<int> anchorWindowFrames;
     double accumDx = 0.0, accumDy = 0.0, accumAng = 0.0, accumLogS = 0.0;
+    bool hasPrevStep = false;
+    FrameStepMotion prevStep{};
 
     for (int f = firstValidFrame + 1; f <= fEnd; ++f) {
         const int doneFrames = f - firstValidFrame;
@@ -532,8 +534,11 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
                 }
                 prevHash = currHash;
 
-                FrameStepMotion step = MotionTracker::estimateStep(prevGray, currGray, f, cfg);
+                FrameStepMotion step = MotionTracker::estimateStep(
+                    prevGray, currGray, f, cfg, hasPrevStep ? &prevStep : nullptr);
                 newBlob.steps[f] = step;
+                prevStep = step;
+                hasPrevStep = true;
 
                 if ((step.flags & FrameStepMotion::kFlagCut) != 0) {
                     anchorGray = currGray.clone();
@@ -1599,7 +1604,11 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
             if (inst->blob.steps.find(frameIdx) == inst->blob.steps.end()) {
                 inst->blob.aspectRatio = aspect;
                 if (frameIdx == inst->lastStreamFrame + 1 && !inst->lastStreamGray.empty()) {
-                    FrameStepMotion step = MotionTracker::estimateStep(inst->lastStreamGray, currGray, frameIdx, cfg);
+                    const FrameStepMotion* prevPtr = nullptr;
+                    auto pit = inst->blob.steps.find(inst->lastStreamFrame);
+                    if (pit != inst->blob.steps.end()) prevPtr = &pit->second;
+                    FrameStepMotion step = MotionTracker::estimateStep(
+                        inst->lastStreamGray, currGray, frameIdx, cfg, prevPtr);
                     inst->blob.steps[frameIdx] = step;
                 } else {
                     FrameStepMotion initStep;

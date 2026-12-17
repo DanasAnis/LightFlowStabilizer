@@ -296,7 +296,8 @@ uint64_t MotionTracker::computeProxyHash(const cv::Mat& gray) {
 FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
                                             const cv::Mat& currGray,
                                             int frameIndex,
-                                            const AnalysisConfig& cfg) {
+                                            const AnalysisConfig& cfg,
+                                            const FrameStepMotion* prevStep) {
     FrameStepMotion out;
     out.frame = frameIndex;
 
@@ -375,8 +376,9 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
         return out;
     }
 
-    // Reprojection threshold in normalized units (~2.2 px in proxy space)
-    const double ransacThreshNorm = 2.2 / dims.sNorm;
+    // Tight reprojection threshold in normalized units (~1.5 px in proxy space) so slow-moving
+    // horizontal foreground edges (e.g. distant passing train cars/traffic) cannot contaminate tx
+    const double ransacThreshNorm = 1.5 / dims.sNorm;
 
     // 3. Estimate 2-DOF Translation (Huber IRLS)
     int transInliers = 0;
@@ -406,9 +408,20 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
         double angle = std::atan2(b, a);
         int cnt1 = !simInliers.empty() ? cv::countNonZero(simInliers) : 0;
 
-        // Check for a large static background cluster among rejected outliers
-        const double mag1 = std::hypot(tx, ty) + std::abs(std::log(std::max(1e-3, scale))) * 0.75;
-        if (!simInliers.empty() && mag1 > 0.015) {
+        // Check for a static background cluster among rejected outliers.
+        // Combines radial-expansion foreground detection with temporal motion continuity (`prevStep`)
+        // so once locked onto the static background, RANSAC never flip-flops frame-by-frame onto
+        // a giant passing foreground object (eliminating alternating horizontal sawtooth jitter!).
+        const double logS1 = std::log(std::max(1e-3, scale));
+        const double absLogS1 = std::abs(logS1);
+        const double mag1 = std::hypot(tx, ty) + absLogS1 * 2.5;
+        const bool hasPrev = (prevStep != nullptr) && ((prevStep->flags & FrameStepMotion::kFlagCut) == 0);
+        const double prevDist1 = hasPrev
+            ? (std::hypot(tx - prevStep->simDx, ty - prevStep->simDy) +
+               3.0 * std::abs(logS1 - prevStep->simLogScale))
+            : 0.0;
+
+        if (!simInliers.empty() && (mag1 > 0.012 || absLogS1 > 0.008 || (hasPrev && prevDist1 > 0.015))) {
             std::vector<cv::Point2f> outPrev, outCurr;
             outPrev.reserve(normPrev.size());
             outCurr.reserve(normCurr.size());
@@ -418,11 +431,11 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
                     outCurr.push_back(normCurr[i]);
                 }
             }
-            if (outPrev.size() >= 24) {
+            if (outPrev.size() >= 10) {
                 cv::Mat inl2;
                 cv::Mat aff2 = cv::estimateAffinePartial2D(
                     outPrev, outCurr, inl2,
-                    cv::RANSAC, ransacThreshNorm, 1200, 0.99, 10
+                    cv::RANSAC, ransacThreshNorm, 1500, 0.995, 12
                 );
                 if (!aff2.empty() && !inl2.empty()) {
                     const int cnt2 = cv::countNonZero(inl2);
@@ -432,21 +445,51 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
                     const double ty2 = aff2.at<double>(1, 2);
                     const double s2 = std::hypot(a2, b2);
                     const double ang2 = std::atan2(b2, a2);
-                    const double mag2 = std::hypot(tx2, ty2) + std::abs(std::log(std::max(1e-3, s2))) * 0.75;
+                    const double logS2 = std::log(std::max(1e-3, s2));
+                    const double absLogS2 = std::abs(logS2);
+                    const double mag2 = std::hypot(tx2, ty2) + absLogS2 * 2.5;
+                    const double prevDist2 = hasPrev
+                        ? (std::hypot(tx2 - prevStep->simDx, ty2 - prevStep->simDy) +
+                           3.0 * std::abs(logS2 - prevStep->simLogScale))
+                        : 0.0;
 
-                    int qMask2 = 0;
+                    int qCounts2[4] = {0, 0, 0, 0};
                     for (size_t i = 0; i < outPrev.size(); ++i) {
                         if (inl2.at<uchar>(static_cast<int>(i))) {
-                            int q = (outPrev[i].x >= 0.0f ? 1 : 0) | (outPrev[i].y >= 0.0f ? 2 : 0);
-                            qMask2 |= (1 << q);
+                            const auto& pt = outPrev[i];
+                            int q = (pt.x >= 0.0f ? 1 : 0) | (pt.y >= 0.0f ? 2 : 0);
+                            ++qCounts2[q];
                         }
                     }
-                    const int qCnt2 = ((qMask2 & 1) ? 1 : 0) + ((qMask2 & 2) ? 1 : 0) +
-                                      ((qMask2 & 4) ? 1 : 0) + ((qMask2 & 8) ? 1 : 0);
+                    // Require >= 5 inliers in a quadrant to count as well-supported for 4-DOF fit
+                    // (prevents 1 stray point across an axis from fitting a noisy lever-arm scale/roll!)
+                    const int qCnt2 = (qCounts2[0] >= 5 ? 1 : 0) + (qCounts2[1] >= 5 ? 1 : 0) +
+                                      (qCounts2[2] >= 5 ? 1 : 0) + (qCounts2[3] >= 5 ? 1 : 0);
 
-                    if (cnt2 >= 20 && cnt2 * 4 >= cnt1 && qCnt2 >= 2 &&
-                        s2 > 0.85 && s2 < 1.18 && std::abs(ang2) < 0.3 &&
-                        mag2 < 0.35 * mag1) {
+                    // Case A (multi-quadrant): Approaching/receding foreground vs calm static background
+                    const bool isExpandingFgMulti = (cnt2 >= 14 && cnt2 * 12 >= cnt1 && qCnt2 >= 2 &&
+                                                     absLogS1 > 0.010 &&
+                                                     absLogS1 > 0.60 * std::abs(angle) &&
+                                                     absLogS2 < 0.0055 &&
+                                                     absLogS2 < 0.45 * absLogS1 &&
+                                                     std::hypot(tx2, ty2) < 0.034 &&
+                                                     mag2 < 0.48 * mag1);
+                    // Case B (lateral): Fast laterally-moving foreground vs broad static background
+                    const bool isLateralFg = (cnt2 >= 20 && cnt2 * 4 >= cnt1 && qCnt2 >= 2 &&
+                                              mag1 > 0.015 &&
+                                              mag2 < 0.35 * mag1);
+                    // Case T (temporal continuity): Cluster 2 stays continuous with previous frame's
+                    // background lock while Cluster 1 jumped suddenly onto a moving foreground!
+                    const bool isTemporalBgMulti = (hasPrev &&
+                                                    cnt2 >= 14 && cnt2 * 12 >= cnt1 && qCnt2 >= 2 &&
+                                                    absLogS2 < 0.0055 &&
+                                                    std::hypot(tx2, ty2) < 0.034 &&
+                                                    prevDist1 > 0.016 &&
+                                                    prevDist2 < 0.40 * prevDist1 &&
+                                                    mag2 < 0.55 * mag1);
+
+                    if (s2 > 0.85 && s2 < 1.18 && std::abs(ang2) < 0.3 &&
+                        (isExpandingFgMulti || isLateralFg || isTemporalBgMulti)) {
                         a = a2; b = b2; tx = tx2; ty = ty2; scale = s2; angle = ang2;
                         cnt1 = cnt2;
                         switchedToBackgroundCluster = true;
@@ -456,6 +499,167 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
                             if (inl2.at<uchar>(static_cast<int>(i))) {
                                 bgPrevPts.push_back(outPrev[i]);
                                 bgCurrPts.push_back(outCurr[i]);
+                            }
+                        }
+                    }
+                }
+
+                // Case C (1-quadrant / narrow-strip fallback for extreme occlusion, e.g. 72% locomotive + blown sky):
+                // Uses clean zero-zoom rigid translation consensus + spatial span + temporal continuity
+                // so a full-height left background strip NEVER flip-flops at borderline expansion rates (0.012-0.018)!
+                if (!switchedToBackgroundCluster &&
+                    (absLogS1 > 0.010 || (hasPrev && prevDist1 > 0.016 && absLogS1 > 0.007))) {
+                    double tbgX = 0.0, tbgY = 0.0;
+                    int tbgCnt = 0;
+                    estimateRobustTranslation(outPrev, outCurr, tbgX, tbgY, tbgCnt);
+                    int tightCnt = 0;
+                    float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+                    const double tightThr = ransacThreshNorm * 1.4;
+                    for (size_t i = 0; i < outPrev.size(); ++i) {
+                        const double ex = static_cast<double>(outCurr[i].x - outPrev[i].x) - tbgX;
+                        const double ey = static_cast<double>(outCurr[i].y - outPrev[i].y) - tbgY;
+                        if (std::hypot(ex, ey) <= tightThr) {
+                            ++tightCnt;
+                            const auto& pt = outPrev[i];
+                            if (pt.x < minX) minX = pt.x;
+                            if (pt.x > maxX) maxX = pt.x;
+                            if (pt.y < minY) minY = pt.y;
+                            if (pt.y > maxY) maxY = pt.y;
+                        }
+                    }
+                    const bool hasBgSpan = ((maxX - minX) >= 0.25f * static_cast<float>(dims.halfW)) ||
+                                           ((maxY - minY) >= 0.35f * static_cast<float>(dims.halfH));
+                    const bool touchesEdge = (minX < -0.55f * static_cast<float>(dims.halfW)) ||
+                                             (maxX >  0.55f * static_cast<float>(dims.halfW)) ||
+                                             (minY < -0.55f * static_cast<float>(dims.halfH)) ||
+                                             (maxY >  0.55f * static_cast<float>(dims.halfH));
+                    const double tbgMag = std::hypot(tbgX, tbgY);
+                    const double prevDistBg = hasPrev
+                        ? (std::hypot(tbgX - prevStep->simDx, tbgY - prevStep->simDy) +
+                           3.0 * std::abs(prevStep->simLogScale))
+                        : 0.0;
+                    const bool radialDominant = (absLogS1 > 0.60 * std::abs(angle));
+                    const bool strongExpand = (absLogS1 > 0.012 && radialDominant &&
+                                               tbgMag < 0.034 && tbgMag < 0.48 * mag1);
+                    const bool temporalHold = (hasPrev && absLogS1 > 0.008 && radialDominant &&
+                                               tbgMag < 0.034 &&
+                                               prevDist1 > 0.016 &&
+                                               prevDistBg < 0.42 * prevDist1 &&
+                                               tbgMag < 0.60 * mag1);
+                    if (tightCnt >= 10 && tightCnt * 18 >= cnt1 && hasBgSpan && touchesEdge &&
+                        (strongExpand || temporalHold)) {
+                        a = 1.0; b = 0.0; tx = tbgX; ty = tbgY; scale = 1.0; angle = 0.0;
+                        cnt1 = tightCnt;
+                        switchedToBackgroundCluster = true;
+                    }
+                }
+            }
+
+            // Case D (Swallowed-Background Recovery via 1-Point RANSAC Zero-Zoom Mode Search):
+            // When a giant approaching foreground expands radially (|log(scale)| > 0.010), its
+            // predicted motion at one edge can momentarily coincide within ~1px of the static
+            // background's shake, causing Pass-1 RANSAC to swallow the background into `simInliers`.
+            // Pre-filtering to points that deviate slightly from Pass 1's radial model (`ePass1 > 0.25*thr`)
+            // cleanly strips out the locomotive's own interior points (which fit Pass 1 to <0.3px)
+            // while retaining swallowed background points so a 1-point rigid-translation RANSAC recovers
+            // the exact static background with zero locomotive bias or false single-layer triggers.
+            if (!switchedToBackgroundCluster && normPrev.size() >= 30 &&
+                (absLogS1 > 0.011 || (hasPrev && absLogS1 > 0.008 && prevDist1 > 0.016))) {
+                const double tightThr = ransacThreshNorm * 0.55; // ~0.82 px rigid-translation tolerance
+                const double minPass1Dev = ransacThreshNorm * 0.22; // ~0.33 px deviation from Pass-1 warp
+                std::vector<size_t> candIdx;
+                candIdx.reserve(normPrev.size());
+                for (size_t i = 0; i < normPrev.size(); ++i) {
+                    const double px = static_cast<double>(normPrev[i].x);
+                    const double py = static_cast<double>(normPrev[i].y);
+                    const double predX = a * px - b * py + tx;
+                    const double predY = b * px + a * py + ty;
+                    const double ePass1 = std::hypot(static_cast<double>(normCurr[i].x) - predX,
+                                                     static_cast<double>(normCurr[i].y) - predY);
+                    if (ePass1 > minPass1Dev) {
+                        candIdx.push_back(i);
+                    }
+                }
+
+                if (candIdx.size() >= 10) {
+                    int bestModeCnt = 0;
+                    double bestTx = 0.0, bestTy = 0.0;
+                    for (size_t k = 0; k < candIdx.size(); ++k) {
+                        const size_t idx = candIdx[k];
+                        const double cx0 = static_cast<double>(normCurr[idx].x - normPrev[idx].x);
+                        const double cy0 = static_cast<double>(normCurr[idx].y - normPrev[idx].y);
+                        int cnt = 0;
+                        for (size_t j = 0; j < candIdx.size(); ++j) {
+                            const size_t jIdx = candIdx[j];
+                            const double dx = static_cast<double>(normCurr[jIdx].x - normPrev[jIdx].x) - cx0;
+                            const double dy = static_cast<double>(normCurr[jIdx].y - normPrev[jIdx].y) - cy0;
+                            if (dx * dx + dy * dy <= tightThr * tightThr) {
+                                ++cnt;
+                            }
+                        }
+                        if (cnt > bestModeCnt) {
+                            bestModeCnt = cnt;
+                            bestTx = cx0;
+                            bestTy = cy0;
+                        }
+                    }
+
+                    if (bestModeCnt >= 10) {
+                        // Refine pure translation mean strictly on consensus points that fit rigid
+                        // translation strictly better than Pass 1's Similarity model!
+                        double sx = 0.0, sy = 0.0;
+                        double sumErrRigid = 0.0, sumErrPass1 = 0.0;
+                        int tightCnt = 0;
+                        float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+                        for (size_t i = 0; i < normPrev.size(); ++i) {
+                            const double px = static_cast<double>(normPrev[i].x);
+                            const double py = static_cast<double>(normPrev[i].y);
+                            const double vx = static_cast<double>(normCurr[i].x) - px;
+                            const double vy = static_cast<double>(normCurr[i].y) - py;
+                            const double eRigid = std::hypot(vx - bestTx, vy - bestTy);
+                            if (eRigid <= tightThr) {
+                                const double predX = a * px - b * py + tx;
+                                const double predY = b * px + a * py + ty;
+                                const double ePass1 = std::hypot(static_cast<double>(normCurr[i].x) - predX,
+                                                                 static_cast<double>(normCurr[i].y) - predY);
+                                if (eRigid < ePass1) {
+                                    sx += vx; sy += vy;
+                                    sumErrRigid += eRigid;
+                                    sumErrPass1 += ePass1;
+                                    ++tightCnt;
+                                    if (normPrev[i].x < minX) minX = normPrev[i].x;
+                                    if (normPrev[i].x > maxX) maxX = normPrev[i].x;
+                                    if (normPrev[i].y < minY) minY = normPrev[i].y;
+                                    if (normPrev[i].y > maxY) maxY = normPrev[i].y;
+                                }
+                            }
+                        }
+                        if (tightCnt >= 10 && sumErrRigid < 0.55 * sumErrPass1) {
+                            const double tbgX = sx / static_cast<double>(tightCnt);
+                            const double tbgY = sy / static_cast<double>(tightCnt);
+                            const bool hasBgSpan = ((maxX - minX) >= 0.25f * static_cast<float>(dims.halfW)) ||
+                                                   ((maxY - minY) >= 0.35f * static_cast<float>(dims.halfH));
+                            const bool touchesEdge = (minX < -0.55f * static_cast<float>(dims.halfW)) ||
+                                                     (maxX >  0.55f * static_cast<float>(dims.halfW)) ||
+                                                     (minY < -0.55f * static_cast<float>(dims.halfH)) ||
+                                                     (maxY >  0.55f * static_cast<float>(dims.halfH));
+                            const double tbgMag = std::hypot(tbgX, tbgY);
+                            const double prevDistBg = hasPrev
+                                ? (std::hypot(tbgX - prevStep->simDx, tbgY - prevStep->simDy) +
+                                   3.0 * std::abs(prevStep->simLogScale))
+                                : 0.0;
+                            const bool radialDominant = (absLogS1 > 0.65 * std::abs(angle));
+                            const bool strongCalm = (absLogS1 > 0.012 && radialDominant &&
+                                                     tbgMag < 0.034 && tbgMag < 0.48 * mag1);
+                            const bool tempCalm   = (hasPrev && absLogS1 > 0.008 && radialDominant &&
+                                                     tbgMag < 0.034 &&
+                                                     prevDist1 > 0.016 &&
+                                                     prevDistBg < 0.45 * prevDist1 &&
+                                                     tbgMag < 0.60 * mag1);
+                            if (tightCnt * 20 >= cnt1 && hasBgSpan && touchesEdge && (strongCalm || tempCalm)) {
+                                a = 1.0; b = 0.0; tx = tbgX; ty = tbgY; scale = 1.0; angle = 0.0;
+                                cnt1 = tightCnt;
+                                switchedToBackgroundCluster = true;
                             }
                         }
                     }
@@ -541,11 +745,15 @@ FrameStepMotion MotionTracker::estimateStep(const cv::Mat& prevGray,
     out.inlierCount = static_cast<uint16_t>(std::min(bestInliers, 65535));
     out.inlierRatio = static_cast<float>(bestInliers) / static_cast<float>(std::max<size_t>(1, prevPts.size()));
 
-    // Final scene-cut check if coherent tracked matches collapsed
-    // Normal handheld frames maintain 40%-95% inlier ratio; hard scene cuts drop below ~8%-15%.
-    if (bestInliers < 12 ||
-        out.inlierRatio < 0.08f ||
-        (out.inlierRatio < 0.16f && frameMad > 0.14)) {
+    // Final scene-cut check if coherent tracked matches genuinely collapsed.
+    // Guard against false scene cuts during fast motion-blurred whip-pans or giant passing objects
+    // (where FB-consistent flow `fbRatio` remains healthy or 2-layer clustering locked onto background,
+    // whereas real edit cuts collapse BOTH `fbRatio` and geometric inliers).
+    const float fbRatio = static_cast<float>(nGood) / static_cast<float>(std::max<size_t>(1, prevPts.size()));
+    if (!switchedToBackgroundCluster &&
+        (bestInliers < 10 ||
+         (out.inlierRatio < 0.055f && fbRatio < 0.18f) ||
+         (out.inlierRatio < 0.09f && frameMad > 0.22))) {
         out.flags |= FrameStepMotion::kFlagCut;
         out.H_persp = cv::Matx33d::eye();
         out.simDx = out.simDy = out.simAngle = out.simLogScale = 0.0;

@@ -93,10 +93,13 @@ public:
     static uint64_t computeProxyHash(const cv::Mat& gray);
 
     // Estimate step motion mapping prevGray -> currGray in centered normalized coords.
+    // Optional `prevStep` provides temporal continuity to prevent foreground-vs-background
+    // RANSAC flip-flopping when a giant moving object (e.g. passing train) fills >65% of the frame.
     static FrameStepMotion estimateStep(const cv::Mat& prevGray,
                                         const cv::Mat& currGray,
                                         int frameIndex,
-                                        const AnalysisConfig& cfg);
+                                        const AnalysisConfig& cfg,
+                                        const FrameStepMotion* prevStep = nullptr);
 };
 
 } // namespace lfstab

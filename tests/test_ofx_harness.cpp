@@ -943,6 +943,162 @@ int main(int argc, char** argv) {
             instA->paramSet.params["rollingShutter"]->doubleVal = 0.0;
             std::cout << "[PASS] Test 2d: Rolling Shutter Dewarp active & border-safe (meanDiff=" << rsDiff << ")\n";
         }
+
+        // Test 2e: Heavy shaky panning clip with Camera Lock ON + tight Crop Ratio (0.50 = 1.20x budget)
+        // Verifies Joint 2D Feasible-Corridor Refit crushes high-frequency shake even while gliding along a pan!
+        {
+            const int nf = 56;
+            gSim.srcFrames = generateShakyClip32f(640, 360, nf, true, true, false, false);
+            double rawPan = measureHighFreqJitterPx(gSim.srcFrames, 2, nf - 3);
+            clickButton(*instA, "analyzeBtn", 0.0);
+            instA->paramSet.params["mode"]->intVal = 1;           // Similarity
+            instA->paramSet.params["cameraLock"]->intVal = 1;     // Camera Lock ON
+            instA->paramSet.params["zoomMode"]->intVal = 0;       // Auto (Fixed Clip)
+            instA->paramSet.params["croppingRatio"]->doubleVal = 0.50; // Tight 1.20x budget!
+            instA->paramSet.params["strength"]->doubleVal = 1.0;
+
+            std::vector<cv::Mat> panLocked;
+            int oobPx = 0;
+            for (int f = 0; f < nf; ++f) {
+                cv::Mat out = renderOne(*instA, f);
+                oobPx += countMagentaSentinelPixels32f(out);
+                panLocked.push_back(std::move(out));
+            }
+            double stabPan = measureHighFreqJitterPx(panLocked, 2, nf - 3);
+            double redPan = (1.0 - stabPan / std::max(1e-6, rawPan)) * 100.0;
+            std::cout << "  Camera Lock shaky pan (CR=0.50): " << rawPan << " px -> " << stabPan
+                      << " px (" << redPan << "% reduction, oobPx=" << oobPx << ")\n";
+            if (redPan < 90.0 || oobPx > 0) {
+                std::cerr << "FAIL [Test 2e]: Camera Lock shaky pan jitter reduction too low ("
+                          << redPan << "%) or oobPx=" << oobPx << "\n";
+                return 1;
+            }
+            instA->paramSet.params["cameraLock"]->intVal = 0;
+            std::cout << "[PASS] Test 2e: Feasible-Corridor Refit keeps shaky pans butter-smooth at tight Crop Ratio\n";
+        }
+
+        // Test 2f: Giant approaching foreground object (65% of frame zooming +3.5%/frame like a locomotive!)
+        // over a shaking static background — MotionTracker must lock onto the static background strip
+        // instead of flip-flopping onto the approaching train and causing zoom stutter!
+        {
+            const int w = 640, h = 360, nf = 24;
+            cv::Mat bgCanvas = makeRichScene32f(w * 2, h * 2, 101);
+            cv::Mat fgCanvas = makeRichScene32f(w * 2, h * 2, 303);
+            std::vector<cv::Mat> trainFrames;
+            trainFrames.reserve(nf);
+            for (int f = 0; f < nf; ++f) {
+                // Static background with handheld shake only (no zoom!)
+                double jx = 7.0 * std::sin(f * 1.35);
+                double jy = 5.0 * std::cos(f * 1.65);
+                cv::Mat Mbg = (cv::Mat_<double>(2, 3) << 1.0, 0.0, -(w * 0.5) + jx,
+                                                          0.0, 1.0, -(h * 0.5) + jy);
+                cv::Mat frame;
+                cv::warpAffine(bgCanvas, frame, Mbg, cv::Size(w, h), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+
+                // Giant textured foreground ("locomotive") filling right 72% of frame, expanding +4.0%/frame!
+                // Plus blown-out white sky covering top-left quadrant -> only bottom-left quadrant has static bg!
+                double fgScale = std::pow(1.040, static_cast<double>(f));
+                cv::Point2f fc(fgCanvas.cols * 0.5f, fgCanvas.rows * 0.5f);
+                cv::Mat Mfg = cv::getRotationMatrix2D(fc, 0.0, fgScale);
+                Mfg.at<double>(0, 2) += (w * 0.65 - fc.x) + f * 3.5;
+                Mfg.at<double>(1, 2) += (h * 0.50 - fc.y);
+                cv::Mat fgWarp;
+                cv::warpAffine(fgCanvas, fgWarp, Mfg, cv::Size(w, h), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+                cv::Rect fgRect(static_cast<int>(w * 0.28), 0, w - static_cast<int>(w * 0.28), h);
+                fgWarp(fgRect).copyTo(frame(fgRect));
+                cv::Rect skyRect(0, 0, static_cast<int>(w * 0.28), h / 2);
+                frame(skyRect).setTo(cv::Scalar(0.95f, 0.96f, 0.98f, 1.0f));
+                trainFrames.push_back(std::move(frame));
+            }
+            gSim.srcFrames = trainFrames;
+            clickButton(*instA, "analyzeBtn", 0.0);
+            instA->paramSet.params["mode"]->intVal = 1;       // Similarity
+            instA->paramSet.params["cameraLock"]->intVal = 1; // Camera Lock ON
+            instA->paramSet.params["zoomMode"]->intVal = 0;   // Auto Fixed
+            instA->paramSet.params["croppingRatio"]->doubleVal = 0.50;
+
+            // Measure bottom-left background-quadrant stability (the ONLY visible static background!)
+            std::vector<cv::Mat> bgStripsRaw, bgStripsStab;
+            for (int f = 0; f < nf; ++f) {
+                cv::Mat out = renderOne(*instA, f);
+                cv::Rect blQuad(16, h / 2 + 12, static_cast<int>(w * 0.23), h / 2 - 28);
+                bgStripsRaw.push_back(trainFrames[f](blQuad).clone());
+                bgStripsStab.push_back(out(blQuad).clone());
+            }
+            double rawBgJit = measureHighFreqJitterPx(bgStripsRaw, 2, nf - 3);
+            double stabBgJit = measureHighFreqJitterPx(bgStripsStab, 2, nf - 3);
+            double bgRed = (1.0 - stabBgJit / std::max(1e-6, rawBgJit)) * 100.0;
+            std::cout << "  Approaching 72% locomotive + blown sky (1 bg quadrant): jitter " << rawBgJit
+                      << " -> " << stabBgJit << " px (" << bgRed << "% reduction)\n";
+            if (bgRed < 80.0) {
+                std::cerr << "FAIL [Test 2f]: MotionTracker locked onto approaching locomotive! bgRed="
+                          << bgRed << "%\n";
+                return 1;
+            }
+            instA->paramSet.params["cameraLock"]->intVal = 0;
+            std::cout << "[PASS] Test 2f: 1-quadrant background lock + scale-pump guard rejects 72% approaching locomotive\n";
+        }
+
+        // Test 2g: Borderline-expansion (+1.5%/frame) 72% locomotive over mild raw shake (~3 px)
+        // Reproduces the exact 0.014-0.018 threshold zone that caused alternating horizontal sawtooth
+        // worse than raw footage, AND verifies zero false scene cuts!
+        {
+            const int w = 640, h = 360, nf = 28;
+            cv::Mat bgCanvas = makeRichScene32f(w * 2, h * 2, 151);
+            cv::Mat fgCanvas = makeRichScene32f(w * 2, h * 2, 404);
+            std::vector<cv::Mat> frames;
+            frames.reserve(nf);
+            for (int f = 0; f < nf; ++f) {
+                // Mild handheld shake (~2.5 px)
+                double jx = 2.5 * std::sin(f * 1.25);
+                double jy = 1.8 * std::cos(f * 1.55);
+                cv::Mat Mbg = (cv::Mat_<double>(2, 3) << 1.0, 0.0, -(w * 0.5) + jx,
+                                                          0.0, 1.0, -(h * 0.5) + jy);
+                cv::Mat frame;
+                cv::warpAffine(bgCanvas, frame, Mbg, cv::Size(w, h), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+
+                // Borderline +1.5%/frame approaching locomotive filling right 72% + blown white sky top-left
+                double fgScale = std::pow(1.015, static_cast<double>(f));
+                cv::Point2f fc(fgCanvas.cols * 0.5f, fgCanvas.rows * 0.5f);
+                cv::Mat Mfg = cv::getRotationMatrix2D(fc, 0.0, fgScale);
+                Mfg.at<double>(0, 2) += (w * 0.65 - fc.x) + f * 4.5;
+                Mfg.at<double>(1, 2) += (h * 0.50 - fc.y);
+                cv::Mat fgWarp;
+                cv::warpAffine(fgCanvas, fgWarp, Mfg, cv::Size(w, h), cv::INTER_LINEAR, cv::BORDER_REFLECT_101);
+                cv::Rect fgRect(static_cast<int>(w * 0.28), 0, w - static_cast<int>(w * 0.28), h);
+                fgWarp(fgRect).copyTo(frame(fgRect));
+                cv::Rect skyRect(0, 0, static_cast<int>(w * 0.28), h / 2);
+                frame(skyRect).setTo(cv::Scalar(0.95f, 0.96f, 0.98f, 1.0f));
+                frames.push_back(std::move(frame));
+            }
+            gSim.srcFrames = frames;
+            clickButton(*instA, "analyzeBtn", 0.0);
+            instA->paramSet.params["mode"]->intVal = 1;       // Similarity
+            instA->paramSet.params["cameraLock"]->intVal = 1; // Camera Lock ON
+            instA->paramSet.params["zoomMode"]->intVal = 0;   // Auto Fixed
+            instA->paramSet.params["croppingRatio"]->doubleVal = 0.50;
+
+            std::vector<cv::Mat> bgRaw, bgStab;
+            for (int f = 0; f < nf; ++f) {
+                cv::Mat out = renderOne(*instA, f);
+                cv::Rect blQuad(16, h / 2 + 12, static_cast<int>(w * 0.23), h / 2 - 28);
+                bgRaw.push_back(frames[f](blQuad).clone());
+                bgStab.push_back(out(blQuad).clone());
+            }
+            double rawJit = measureHighFreqJitterPx(bgRaw, 2, nf - 3);
+            double stabJit = measureHighFreqJitterPx(bgStab, 2, nf - 3);
+            double red = (1.0 - stabJit / std::max(1e-6, rawJit)) * 100.0;
+            const std::string st2g = instA->paramSet.params["statusMsg"]->strVal;
+            std::cout << "  Borderline +1.5%/f locomotive (mild raw shake): bg jitter " << rawJit
+                      << " -> " << stabJit << " px (" << red << "% reduction) | status=\"" << st2g << "\"\n";
+            if (red < 80.0 || st2g.find("shots") != std::string::npos) {
+                std::cerr << "FAIL [Test 2g]: Borderline foreground caused horizontal sawtooth or false scene cut! "
+                          << "red=" << red << "% status=\"" << st2g << "\"\n";
+                return 1;
+            }
+            instA->paramSet.params["cameraLock"]->intVal = 0;
+            std::cout << "[PASS] Test 2g: Temporal background continuity eliminates borderline horizontal sawtooth & false cuts\n";
+        }
     }
 
     // ------------------------------------------------------------------------

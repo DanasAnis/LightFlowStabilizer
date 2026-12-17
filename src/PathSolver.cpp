@@ -81,9 +81,17 @@ inline void addStencil(std::vector<std::array<double, 4>>& band,
     }
 }
 
-// Cinematographic L1/IRLS 1D Optimal Camera Path (Grundmann-inspired) with optional
-// Look-Ahead Crop Corridor: anticipates big jolts 15-30 frames ahead and glides smoothly
-// inside +/-maxDelta instead of abruptly hitting post-hoc alpha damping!
+// Forward declaration for smooth IRLS warm-start
+std::vector<double> smoothChannelGaussian(const std::vector<double>& raw, double smoothParam);
+
+// Cinematographic L1/IRLS 1D Optimal Camera Path (Grundmann-inspired) with
+// Active-Set Boundary-Targeted Crop Corridor:
+// - Inside +/-maxDelta, the path evolves purely under L1 1st/2nd/3rd derivative smoothness
+//   (zero corridor drag, zero jitter bleed-through).
+// - Only when the smooth path pushes outside [raw[i] - wall, raw[i] + wall] does a one-sided
+//   barrier gently steer it toward the *corridor boundary* (never toward noisy raw[i]!),
+//   acting like a stiff steel wire threaded through a wavy tunnel so high-frequency shake is
+//   crushed even while riding the edge of the crop budget during long pans.
 std::vector<double> smoothChannelL1IRLS(const std::vector<double>& raw,
                                         double smoothParam,
                                         double epsScale,
@@ -94,21 +102,23 @@ std::vector<double> smoothChannelL1IRLS(const std::vector<double>& raw,
     }
 
     // Exponential mapping so smooth slider [0..1] feels perceptually linear
-    // smooth = 0.0 -> tiny, 0.35 -> Resolve default, 1.0 -> heavy steadicam
+    // smooth = 0.0 -> tiny, 0.35 -> balanced gimbal, 0.75-1.0 -> heavy steadicam
     const double sCurve = std::pow(10.0, smoothParam * 3.0) - 1.0; // 0 .. 999
-    const double w1 = 0.25 * sCurve * epsScale;
-    const double w2 = 3.50 * sCurve * epsScale;
-    const double w3 = 18.0 * sCurve * epsScale;
+    const double w1 = 0.30 * sCurve * epsScale;
+    const double w2 = 4.20 * sCurve * epsScale;
+    const double w3 = 22.0 * sCurve * epsScale;
 
     const double eps1 = 0.002 * epsScale;
     const double eps2 = 0.001 * epsScale;
     const double eps3 = 0.0005 * epsScale;
 
     const bool useCorridor = (maxDelta > 1e-4);
-    const double softZone  = 0.80 * maxDelta;
-    const double margin    = std::max(1e-5, maxDelta - softZone);
+    const double wallDelta = 0.94 * maxDelta;
+    // Scale barrier stiffness gently relative to smoothing scale so high-frequency
+    // hand shake on single frames never overwhelms 2nd/3rd-derivative spline stiffness!
+    const double barrierBase = std::max(8.0, 0.20 * sCurve);
 
-    std::vector<double> sol = raw;
+    std::vector<double> sol = smoothChannelGaussian(raw, std::min(1.0, smoothParam * 0.85));
     std::vector<std::array<double, 4>> band(n);
     std::vector<double> rhs(n);
 
@@ -116,19 +126,25 @@ std::vector<double> smoothChannelL1IRLS(const std::vector<double>& raw,
     static constexpr double kD2[3] = {1.0, -2.0, 1.0};
     static constexpr double kD3[4] = {-1.0, 3.0, -3.0, 1.0};
 
-    const int kIterations = 16;
+    const int kIterations = 20;
     for (int iter = 0; iter < kIterations; ++iter) {
         for (int i = 0; i < n; ++i) {
-            double dataW = 1.0;
+            double diag = 1.0;
+            double b = raw[i];
             if (useCorridor) {
-                const double err = std::abs(sol[i] - raw[i]);
-                if (err > softZone) {
-                    const double ex = (err - softZone) / margin;
-                    dataW += 30.0 * ex * ex + 140.0 * ex * ex * ex * ex;
+                const double diff = sol[i] - raw[i];
+                const double absDiff = std::abs(diff);
+                if (absDiff > wallDelta) {
+                    const double over = (absDiff - wallDelta) / std::max(1e-5, maxDelta);
+                    const double bw = std::min(barrierBase * (1.0 + 18.0 * over * over),
+                                               barrierBase * 40.0);
+                    const double bound = raw[i] + ((diff >= 0.0) ? wallDelta : -wallDelta);
+                    diag += bw;
+                    b += bw * bound;
                 }
             }
-            band[i] = {dataW, 0.0, 0.0, 0.0}; // Data fidelity term: dataW * (s_i - p_i)^2
-            rhs[i] = dataW * raw[i];
+            band[i] = {diag, 0.0, 0.0, 0.0};
+            rhs[i] = b;
         }
 
         // First derivative (constant / tripod segments)
@@ -285,12 +301,14 @@ std::vector<double> buildSmoothUpperEnvelope(const std::vector<double>& reqZoom,
     return out;
 }
 
-// Corridor-constrained L1 Tripod Lock solver for Camera Lock mode.
+// Active-Set Boundary-Targeted L1 Tripod Lock solver for Camera Lock mode.
 // - When the raw trajectory fits inside +/-maxDelta around its median (true handheld tripod shot),
 //   locks to an exact constant median value (0.0 velocity, rock-steady tripod).
-// - When a giant moving foreground object (e.g. passing train) or long pan causes cumulative
-//   optical-flow drift beyond +/-maxDelta, smoothly glides within the safe crop corridor using
-//   strong L1 zero-velocity holds so the image stays sharp and never zooms in 5x-10x!
+// - When a giant moving foreground object (e.g. passing train) or an intentional pan pushes
+//   beyond +/-maxDelta, threads a ultra-stiff L1/cubic spline inside the safe crop corridor:
+//   * Uses a one-sided active-set barrier targeting the *corridor wall* (raw[i] +/- wallDelta),
+//     NEVER pulling toward noisy raw[i] and NEVER post-clamping to raw[i] +/- safeDelta!
+//   * High-frequency handheld jitter is completely crushed even while gliding along a long pan.
 std::vector<double> solveCameraLockChannel(const std::vector<double>& raw,
                                            double maxDelta,
                                            double epsScale) {
@@ -312,20 +330,16 @@ std::vector<double> solveCameraLockChannel(const std::vector<double>& raw,
         return std::vector<double>(n, med);
     }
 
-    // Initialize inside the safe corridor around raw
-    std::vector<double> sol = smoothChannelGaussian(raw, 0.85);
-    for (int i = 0; i < n; ++i) {
-        sol[i] = std::clamp(sol[i], raw[i] - safeDelta, raw[i] + safeDelta);
-    }
+    // Initialize with a very smooth low-pass path (never raw-clamped!)
+    std::vector<double> sol = smoothChannelGaussian(raw, 0.95);
 
-    const double w1 = 220.0 * epsScale;
-    const double w2 = 750.0 * epsScale;
-    const double w3 = 2400.0 * epsScale;
-    const double eps1 = 0.0015 * epsScale;
-    const double eps2 = 0.0008 * epsScale;
-    const double eps3 = 0.0004 * epsScale;
-    const double softZone = 0.78 * safeDelta;
-    const double margin   = std::max(1e-5, safeDelta - softZone);
+    const double w1 = 260.0 * epsScale;
+    const double w2 = 1600.0 * epsScale;
+    const double w3 = 6000.0 * epsScale;
+    const double eps1 = 0.0012 * epsScale;
+    const double eps2 = 0.0006 * epsScale;
+    const double eps3 = 0.0003 * epsScale;
+    const double wallDelta = 0.94 * safeDelta;
 
     std::vector<std::array<double, 4>> band(n);
     std::vector<double> rhs(n);
@@ -334,17 +348,27 @@ std::vector<double> solveCameraLockChannel(const std::vector<double>& raw,
     static constexpr double kD2[3] = {1.0, -2.0, 1.0};
     static constexpr double kD3[4] = {-1.0, 3.0, -3.0, 1.0};
 
-    const int kIterations = 20;
+    const int kIterations = 24;
     for (int iter = 0; iter < kIterations; ++iter) {
         for (int i = 0; i < n; ++i) {
-            const double err = std::abs(sol[i] - raw[i]);
-            double dataW = 0.002; // Tiny fidelity inside safe corridor -> flat tripod holds!
-            if (err > softZone) {
-                const double excess = (err - softZone) / margin;
-                dataW += 45.0 * excess * excess + 220.0 * excess * excess * excess * excess;
+            // Tiny interior regularization keeps SPD well-conditioned while allowing dead-flat holds
+            double diag = 0.0005;
+            double b = 0.0005 * raw[i];
+
+            const double diff = sol[i] - raw[i];
+            const double absDiff = std::abs(diff);
+            if (absDiff > wallDelta) {
+                const double over = (absDiff - wallDelta) / safeDelta;
+                // Progressive one-sided wall barrier targeting the smooth boundary (NOT raw[i]!):
+                // Strong enough to keep the spline inside the crop corridor, gentle enough that
+                // w2/w3 spline stiffness crushes frame-to-frame handheld shake completely!
+                const double bw = std::min(120.0 * (1.0 + 25.0 * over * over), 4000.0);
+                const double bound = raw[i] + ((diff >= 0.0) ? wallDelta : -wallDelta);
+                diag += bw;
+                b += bw * bound;
             }
-            band[i] = {dataW, 0.0, 0.0, 0.0};
-            rhs[i] = dataW * raw[i];
+            band[i] = {diag, 0.0, 0.0, 0.0};
+            rhs[i] = b;
         }
 
         if (n >= 2) {
@@ -375,11 +399,59 @@ std::vector<double> solveCameraLockChannel(const std::vector<double>& raw,
         sol.swap(rhs);
     }
 
-    // Final gentle safety clamp inside +/-safeDelta
-    for (int i = 0; i < n; ++i) {
-        sol[i] = std::clamp(sol[i], raw[i] - safeDelta, raw[i] + safeDelta);
-    }
+    // Do NOT hard-clamp sol[i] to raw[i] +/- safeDelta here!
+    // Hard-clamping stamps raw handheld shake directly back into the solved path;
+    // any residual 1-2% peak overshoot is smoothly absorbed by Step 3's envelope damper.
     return sol;
+}
+
+// Smooth feasible-corridor refit pass:
+// Given current smooth path `cur`, raw trajectory `raw`, and per-frame violation weights
+// `violW[i] >= 0` + feasible targets `target[i]` (where violW[i] > 0 only on frames exceeding
+// the 2D Crop Ratio zoom budget), solves an O(N) banded spline that bends smoothly into the
+// feasible corridor along the low-frequency pan trend while crushing high-frequency hand shake!
+std::vector<double> refitChannelToFeasibleCorridor(const std::vector<double>& cur,
+                                                   const std::vector<double>& target,
+                                                   const std::vector<double>& violW,
+                                                   double epsScale,
+                                                   bool cameraLock) {
+    const int n = static_cast<int>(cur.size());
+    if (n <= 3) return target;
+
+    // Balanced 2nd & 3rd derivative stiffness filters out all 3-12 Hz handheld shake from `target`
+    // while cleanly pulling low-frequency pan lag strictly inside the 2D crop budget (alpha -> 1.0!).
+    const double w1 = (cameraLock ? 30.0 : 4.0) * epsScale;
+    const double w2 = (cameraLock ? 650.0 : 320.0) * epsScale;
+    const double w3 = (cameraLock ? 3200.0 : 1600.0) * epsScale;
+
+    std::vector<std::array<double, 4>> band(n);
+    std::vector<double> rhs(n);
+
+    static constexpr double kD1[2] = {-1.0, 1.0};
+    static constexpr double kD2[3] = {1.0, -2.0, 1.0};
+    static constexpr double kD3[4] = {-1.0, 3.0, -3.0, 1.0};
+
+    for (int i = 0; i < n; ++i) {
+        const double keepW = cameraLock ? 0.05 : 0.35;
+        const double pushW = violW[i];
+        band[i] = {keepW + pushW, 0.0, 0.0, 0.0};
+        rhs[i] = keepW * cur[i] + pushW * target[i];
+    }
+
+    if (n >= 2) {
+        for (int i = 0; i < n - 1; ++i) addStencil(band, i, kD1, 2, w1);
+    }
+    if (n >= 3) {
+        for (int i = 0; i < n - 2; ++i) addStencil(band, i, kD2, 3, w2);
+    }
+    if (n >= 4) {
+        for (int i = 0; i < n - 3; ++i) addStencil(band, i, kD3, 4, w3);
+    }
+
+    if (!solveSpdBanded3(band, rhs)) {
+        return cur;
+    }
+    return rhs;
 }
 
 } // namespace
@@ -445,16 +517,18 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
                          : (settings.mode == StabilizeMode::Similarity)         ? 4
                          : 8;
 
-    // Natural per-channel scale factors for L1 IRLS Charbonnier epsilon & weights
-    static constexpr std::array<double, 8> kChannelEpsScale = {
-        1.0,  // tx
-        1.0,  // ty
-        0.5,  // rot (radians)
-        0.35, // log-scale
-        0.25, // aspect
-        0.25, // shear
-        0.20, // perspective px
-        0.20  // perspective py
+    // Natural per-channel scale factors for L1 IRLS Charbonnier epsilon & weights.
+    // Scale tx by dims.halfW (e.g. 1.778 for 16:9) so horizontal smoothing stiffness matches
+    // vertical stiffness in screen-fraction units instead of being 1.78x weaker during pans!
+    const std::array<double, 8> channelEpsScale = {
+        std::max(1.0, dims.halfW), // tx (aspect-compensated for widescreen 16:9 / 2.39:1)
+        1.0,                       // ty
+        0.5,                       // rot (radians)
+        0.35,                      // log-scale
+        0.25,                      // aspect
+        0.25,                      // shear
+        0.20,                      // perspective px
+        0.20                       // perspective py
     };
 
     // 2. Solve each continuous segment independently
@@ -462,18 +536,43 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
         const int n = static_cast<int>(seg.size());
         if (n == 0) continue;
 
+        // Extract per-frame 8D tangent-space steps
+        std::vector<Vec8d> stepVecs(n);
+        for (int i = 0; i < n; ++i) stepVecs[i].fill(0.0);
+        for (int i = 1; i < n; ++i) {
+            cv::Matx33d F = seg[i]->stepMatrixForMode(settings.mode);
+            cv::Matx33d L = matLogSL3(F);
+            stepVecs[i] = sl3ToVec8(L);
+        }
+
+        // Physical Scale-Pump & Foreground-Rewind Stutter Guard (Similarity & Perspective modes):
+        // A handheld camera cannot physically shake zoom by > ~0.8%/frame (|v[3]| > 0.0027 in sl(3),
+        // where visual scale = exp(3 * v[3])). Larger per-frame scale steps come from either:
+        //   (a) a giant approaching/receding foreground object (e.g. locomotive filling 70%+ of frame)
+        //       momentarily hijacking optical flow, or
+        //   (b) an intentional lens zoom.
+        // Canceling a +4%/frame foreground expansion by zooming the frame out -4% on that frame
+        // visually "rewinds" the approaching object back to its previous frame's size ("repeating
+        // frame" stutter). Soft-capping per-frame scale-step innovation preserves subtle handheld
+        // scale stabilization while making backward zoom-rewind stutters mathematically impossible!
+        if (activeDofs >= 4 && n >= 4) {
+            constexpr double kScaleStepKnee = 0.0024; // ~0.72%/frame visual scale innovation
+            for (int i = 1; i < n; ++i) {
+                const double vs = stepVecs[i][3];
+                if (std::abs(vs) > 1e-6) {
+                    stepVecs[i][3] = kScaleStepKnee * std::tanh(vs / kScaleStepKnee);
+                }
+            }
+        }
+
         // Build cumulative 8D tangent-space trajectory Q[0..n-1]
         std::array<std::vector<double>, 8> rawTraj;
         for (int c = 0; c < 8; ++c) {
             rawTraj[c].assign(n, 0.0);
         }
-
         for (int i = 1; i < n; ++i) {
-            cv::Matx33d F = seg[i]->stepMatrixForMode(settings.mode);
-            cv::Matx33d L = matLogSL3(F);
-            Vec8d v = sl3ToVec8(L);
             for (int c = 0; c < activeDofs; ++c) {
-                rawTraj[c][i] = rawTraj[c][i - 1] + v[c];
+                rawTraj[c][i] = rawTraj[c][i - 1] + stepVecs[i][c];
             }
         }
 
@@ -506,7 +605,7 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
                 std::min(0.025, zoomAllow * 0.10)                      // 7: py
             };
             for (int c = 0; c < activeDofs; ++c) {
-                smoothTraj[c] = solveCameraLockChannel(rawTraj[c], lockMaxDelta[c], kChannelEpsScale[c]);
+                smoothTraj[c] = solveCameraLockChannel(rawTraj[c], lockMaxDelta[c], channelEpsScale[c]);
             }
         } else {
             const double effBudget = (settings.zoomMode != ZoomMode::Off)
@@ -534,7 +633,7 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
                     chanSmooth = std::min(1.0, smooth * 1.35 + rollBoost);
                 }
                 if (settings.solver == PathSolverType::CinematicL1) {
-                    smoothTraj[c] = smoothChannelL1IRLS(rawTraj[c], chanSmooth, kChannelEpsScale[c],
+                    smoothTraj[c] = smoothChannelL1IRLS(rawTraj[c], chanSmooth, channelEpsScale[c],
                                                         corridorMaxDelta[c]);
                 } else {
                     smoothTraj[c] = smoothChannelGaussian(rawTraj[c], chanSmooth);
@@ -585,6 +684,96 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
             }
         }
 
+        // 2.5 Joint 2D Feasible-Corridor Refit (when Auto-Zoom is active):
+        // Eliminates micro-jitter bleed-through on shaky pans!
+        // Instead of relying heavily on Step 3's raw alpha-blending (which mixes (1 - alpha) of
+        // raw handheld shake back into the output whenever multi-DOF corrections exceed maxAllowedZoom),
+        // we iteratively bend `smoothTraj` via a stiff 2nd/3rd-derivative spline into the exact 2D
+        // Crop Ratio box. The stiff spline follows the low-frequency pan trend cleanly while
+        // crushing high-frequency hand shake so alpha stays near 1.0!
+        if (settings.zoomMode != ZoomMode::Off && strength > 1e-5 && n >= 6) {
+            const double refitBudget = std::max(1.015, maxAllowedZoom * 0.985);
+            const int kOuterRefits = 6;
+            for (int pass = 0; pass < kOuterRefits; ++pass) {
+                std::vector<double> violW(n, 0.0);
+                std::array<std::vector<double>, 8> targets;
+                for (int c = 0; c < activeDofs; ++c) {
+                    targets[c] = smoothTraj[c];
+                }
+
+                int exceedCount = 0;
+                const double passGain = 32.0 * std::pow(1.75, static_cast<double>(pass));
+
+                for (int i = 0; i < n; ++i) {
+                    Vec8d negDelta;
+                    for (int c = 0; c < 8; ++c) {
+                        negDelta[c] = -(smoothTraj[c][i] - rawTraj[c][i]) * strength;
+                    }
+                    cv::Matx33d invC = normalizeH22(rsMats[i] * matExp3x3(vec8ToSl3(negDelta)));
+
+                    if (!isCorrectionWithinZoomBudget(invC, dims.halfW, dims.halfH, refitBudget, borderSafetyNorm)) {
+                        ++exceedCount;
+                        double lo = 0.0, hi = 1.0;
+                        for (int it = 0; it < 12; ++it) {
+                            double mid = 0.5 * (lo + hi);
+                            Vec8d scNeg;
+                            for (int c = 0; c < 8; ++c) scNeg[c] = negDelta[c] * mid;
+                            cv::Matx33d rsBlend = cv::Matx33d::eye() + (rsMats[i] - cv::Matx33d::eye()) * mid;
+                            cv::Matx33d invMid = normalizeH22(rsBlend * matExp3x3(vec8ToSl3(scNeg)));
+                            if (isCorrectionWithinZoomBudget(invMid, dims.halfW, dims.halfH, refitBudget, borderSafetyNorm)) {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        const double shortfall = std::max(0.02, 1.0 - lo);
+                        violW[i] = passGain * shortfall;
+                        for (int c = 0; c < activeDofs; ++c) {
+                            targets[c][i] = rawTraj[c][i] + lo * (smoothTraj[c][i] - rawTraj[c][i]);
+                        }
+                    }
+                }
+
+                if (exceedCount == 0) {
+                    break;
+                }
+
+                for (int c = 0; c < activeDofs; ++c) {
+                    smoothTraj[c] = refitChannelToFeasibleCorridor(
+                        smoothTraj[c], targets[c], violW, channelEpsScale[c], settings.cameraLock);
+                }
+            }
+
+            // Recompute tangent-space corrections from the refined smooth trajectory
+            for (int i = 0; i < n; ++i) {
+                deltaQ[i].fill(0.0);
+                for (int c = 0; c < activeDofs; ++c) {
+                    deltaQ[i][c] = (smoothTraj[c][i] - rawTraj[c][i]) * strength;
+                }
+            }
+        }
+
+        // 2.6 Smooth scale-correction slew guard (prevents rapid zoom pumping / visual frame-rewind)
+        if (activeDofs >= 4 && n >= 5) {
+            std::vector<double> scCorr(n, 0.0);
+            for (int i = 0; i < n; ++i) scCorr[i] = deltaQ[i][3];
+            // 5-tap zero-phase binomial smooth on scale correction alone eliminates 1-frame zoom chatter
+            // without touching X/Y translation or horizon roll cancellation!
+            for (int pass = 0; pass < 2; ++pass) {
+                std::vector<double> tmp = scCorr;
+                for (int i = 0; i < n; ++i) {
+                    const double s_m2 = scCorr[std::max(0, i - 2)];
+                    const double s_m1 = scCorr[std::max(0, i - 1)];
+                    const double s_0  = scCorr[i];
+                    const double s_p1 = scCorr[std::min(n - 1, i + 1)];
+                    const double s_p2 = scCorr[std::min(n - 1, i + 2)];
+                    tmp[i] = 0.0625 * (s_m2 + 4.0 * s_m1 + 6.0 * s_0 + 4.0 * s_p1 + s_p2);
+                }
+                scCorr.swap(tmp);
+            }
+            for (int i = 0; i < n; ++i) deltaQ[i][3] = scCorr[i];
+        }
+
         // 3. Enforce Cropping Ratio budget (when Auto-Zoom is active)
         // Smoothly dampens extreme bumps so one bad jolt never ruins the entire clip's sharpness!
         std::vector<double> alpha(n, 1.0);
@@ -619,7 +808,7 @@ SolvedTrajectory PathSolver::solve(const std::map<int, FrameStepMotion>& steps,
             }
 
             if (anyExceeded) {
-                alpha = buildSmoothLowerEnvelope(rawAlpha, std::min(12, std::max(2, n / 8)));
+                alpha = buildSmoothLowerEnvelope(rawAlpha, std::min(18, std::max(3, n / 6)));
             }
         }
 
