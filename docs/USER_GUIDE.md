@@ -51,8 +51,8 @@ What `install.sh` does:
    Click the **Stabilize** button at the top of the effect settings.
    - A native progress window appears showing live percentage, frame progress, estimated time left, and a **Cancel** button.
    - Analysis runs once per clip and tracks all three motion models simultaneously.
-   - When finished, **Status** updates with a summary such as:
-     `Analyzed 320f | Perspective | Zoom +6.4% | Track 89%`
+   - When finished, **Status** updates with a concise summary such as:
+     `320f | Similarity | +6.4% | 89%`
 3. **Tune Interactively (No Re-Analysis Needed!):**
    Switch **Mode** (`Perspective`, `Similarity`, `Translation`, `Translation + Horizon`), toggle **Camera Lock**, or move **Smooth**, **Strength**, **Crop Ratio**, **Roll Shutter**, and **Zoom**. Changes recalculate instantaneously.
 4. **Compare Before & After:**
@@ -76,9 +76,9 @@ What `install.sh` does:
 
 | Control | Default | What It Does |
 | :--- | :---: | :--- |
-| **Mode** | `Perspective` | **Perspective (8-DOF):** Removes pan, tilt, roll, zoom, and perspective/keystone wobble. Best all-rounder.<br>**Similarity (4-DOF):** Removes pan, tilt, roll, and zoom only. Use if strong foreground/background parallax causes slight perspective warping.<br>**Translation + Horizon (3-DOF Rigid):** Removes X/Y shake and actively steadies horizon & vertical roll (Z-axis rotation) with **no zoom pumping and no perspective wobble**. Ideal for architecture, landscapes, and gimbal-like walking shots.<br>**Translation (2-DOF):** Removes X/Y jitter only (roll-decoupled). Safest for chaotic scenes or heavy foreground motion. |
+| **Mode** | `Similarity` | **Similarity (4-DOF, Default):** Removes pan, tilt, roll, and zoom cleanly — natural first-click results across most handheld footage.<br>**Perspective (8-DOF):** Removes pan, tilt, roll, zoom, and perspective/keystone wobble.<br>**Translation + Horizon (3-DOF Rigid):** Removes X/Y shake and actively steadies horizon & vertical roll (Z-axis rotation) with **no zoom pumping and no perspective wobble**. Ideal for architecture, landscapes, and gimbal-like walking shots.<br>**Translation (2-DOF):** Removes X/Y jitter only (roll-decoupled). Safest for chaotic scenes or heavy foreground motion.<br>*(Tip: Save your favorite mode as a Lightworks Template or Resolve Preset for 1-click recall.)* |
 | **Camera Lock** | `Off` | Locks the shot to a stationary tripod-like view anchored at the **midpoint** of the clip (minimizing zoom). Best for handheld static shots, interviews, or telephoto locks. |
-| **Zoom** | `Auto (Fixed Clip)` | **Auto (Fixed Clip):** Applies the exact minimum constant zoom needed across the clip so no black borders ever appear and framing never breathes.<br>**Auto (Dynamic):** Gently zooms in only around shaky moments and relaxes back to `1.0x` native pixels during calm sections.<br>**Off (Manual Only):** Disables auto-zoom so you can reframe manually or use Edge Fill. |
+| **Zoom** | `Auto Fixed` | **Auto Fixed:** Applies the exact minimum constant zoom needed across the clip so no black borders ever appear and framing never breathes.<br>**Auto Dynamic:** Gently zooms in only around shaky moments and relaxes back to `1.0x` native pixels during calm sections.<br>**Off:** Disables auto-zoom so you can reframe manually or use Edge Fill. |
 | **Crop Ratio** | `0.50` | Controls your maximum zoom/quality budget.<br>• **Higher (`0.70–0.90`):** Preserves more of the original frame (less zoom, sharper image) by gently dampening stabilization on extreme bumps.<br>• **Lower (`0.10–0.40`):** Allows stronger crop/zoom (up to 40–50%) for heavily shaken footage. |
 | **Smooth** | `0.35` | Strength of camera path smoothing (`0.0` = micro-jitter removal only, `0.35` = gimbal-like handheld, `0.75–1.0` = floating steadicam). |
 | **Strength** | `1.00` | Blends between raw handheld motion (`0.0`) and full stabilization (`1.0`). Keyframable! |
@@ -87,29 +87,29 @@ What `install.sh` does:
 
 | Control | Default | What It Does |
 | :--- | :---: | :--- |
-| **Path Solver** | `Cinematic L1` | **Cinematic L1 (Optimal Path):** Produces steady holds, linear pans, and natural ease-in/out.<br>**Zero-Phase Gaussian:** Classic smooth low-pass filter; helpful for fast erratic sports/action. |
-| **Resampling Quality** | `Auto (Fast Preview / Lanczos-4 Export)` | **Auto (Recommended):** Automatically uses ultra-fast multi-core Bilinear for smooth timeline playback/scrubbing, and switches to full **Lanczos-4** during Export.<br>**Lanczos-4 (Always Highest Quality):** Sharpest output for both preview and export.<br>**Bicubic (Always Balanced):** Smooth with minimal ringing on hard graphics/text.<br>**Bilinear (Always Fastest):** Fastest mode for both preview and export. |
-| **GPU / Acceleration** | `Auto` | **Auto (CUDA / OpenGL / Vulkan):** Automatically uses zero-copy OpenFX CUDA/OpenGL if provided by the host, otherwise 4-stream pinned CUDA (NVIDIA) → Vulkan Compute (AMD/Intel/NVIDIA) → Fast Multi-Core CPU.<br>You can also force **CUDA GPU**, **Vulkan GPU**, or **CPU (Fast Multi-Core)** for testing. |
+| **Path Solver** | `Cinematic L1` | **Cinematic L1:** Produces steady holds, linear pans, and natural ease-in/out.<br>**Gaussian:** Classic smooth zero-phase low-pass filter; helpful for fast erratic sports/action. |
+| **Resampling** | `Lanczos-4` | **Lanczos-4 (Default):** Sharpest output for both timeline playback and export.<br>**Bicubic:** Smooth with minimal ringing on hard graphics/text.<br>**Bilinear:** Fastest filter when editing 4K on CPU-only machines. |
+| **Acceleration** | `Auto` | **Auto:** Automatically uses zero-copy OpenFX CUDA/OpenGL if provided by the host, otherwise 4-stream pinned CUDA (NVIDIA) → Vulkan Compute (AMD/Intel/NVIDIA) → Fast Multi-Core CPU.<br>You can also force **CUDA**, **Vulkan**, or **CPU** directly. |
+| **Engine** | *(Read-only)* | Live status line showing the active compute backend (`● GPU (CUDA)`, `● GPU (OpenGL)`, `● GPU (Vulkan)`, or `○ CPU (Multi-Core)`). |
 | **Manual Zoom** | `0.0%` | Extra zoom percentage stacked on top of Auto-Zoom (or standalone when Zoom is `Off`). Keyframable. |
 | **Roll Shutter** | `0.0` | Compensates CMOS rolling-shutter ("jello"/skew) wobble on mirrorless cameras and smartphones (`0.0` = off, `0.35–0.65` typical). |
-| **Edge Fill (Zoom Off)** | `Black` | Border fill mode (`Black`, `Mirror (Reflect)`, or `Replicate`) used only when **Zoom** is set to `Off`. |
-| **Tracking Accuracy** | `Standard (960px)` | Resolution of the internal optical-flow tracking proxy (`Fast 640px`, `Standard 960px`, `High 1280px`). Only affects analysis speed/precision—output is always full original resolution. *(Re-click **Stabilize** after changing this.)* |
-| **Center Mask** | `0.0` | Excludes a central square fraction (`0.0` to `0.7`) from tracking. Useful when a large moving person fills the center of the frame. *(Re-click **Stabilize** after changing this.)* |
+| **Edge Fill** | `Black` | Border fill mode (`Black`, `Mirror`, or `Replicate`) used only when **Zoom** is set to `Off`. |
+| **Tracking** | `Standard` | Resolution of the internal optical-flow tracking proxy (`Standard` = 960px, `High` = 1280px, `Fast` = 640px). Only affects analysis speed/precision—output is always full original resolution. *(Re-click **Stabilize** after changing this.)* |
 | **Split Wipe** | `1.0` | Drag left to wipe between Stabilized (left) and Original (right). Keyframable for before/after demos. |
-| **Show Diagnostics Overlay** | `Off` | Displays the safe-frame crop border (green = normal, amber = Crop Ratio dampening active), center crosshair, zoom readout, and active GPU/CPU backend. |
+| **Overlay** | `Off` | **Off (Default):** Clean video output.<br>**Motion Guide:** Top-left semi-transparent dark rounded badge with a gentle coral-red shark inside a live-warped viewport frame (green = smooth, amber/orange = Crop Ratio clamping) plus live zoom & roll readout.<br>**Diagnostics HUD:** Safe-crop frame border, center crosshair, and frame/zoom/engine telemetry banner.<br>**Both:** Shows Motion Guide and Diagnostics HUD stacked cleanly without overlap. |
 
 ---
 
 ## 4. Recommended Shot Recipes
 
 - **Handheld Walking / Travel B-Roll:**
-  `Mode: Perspective` · `Path Solver: Cinematic L1` · `Smooth: 0.40–0.55` · `Crop Ratio: 0.45` · `Zoom: Auto (Fixed Clip)`
+  `Mode: Similarity` (or `Perspective`) · `Path Solver: Cinematic L1` · `Smooth: 0.40–0.55` · `Crop Ratio: 0.45` · `Zoom: Auto Fixed`
 - **Handheld Static Shot (Fake Tripod):**
-  `Camera Lock: On` · `Mode: Perspective` (or `Similarity`) · `Crop Ratio: 0.55`
-- **Talking Head / Vlog (Person Moving in Center):**
-  `Center Mask: 0.35–0.50` → click **Stabilize** → `Mode: Similarity` or `Translation` · `Smooth: 0.35`
+  `Camera Lock: On` · `Mode: Similarity` (or `Perspective`) · `Crop Ratio: 0.55`
+- **Large Moving Foreground Subject (Passing Train / Crowd / Vlog):**
+  Automatic multi-tier background-lock RANSAC handles moving foregrounds automatically — just click **Stabilize** with `Mode: Similarity` or `Translation + Horizon`.
 - **Maximum Sharpness on Mostly Calm Clip with One Brief Bump:**
-  `Zoom: Auto (Dynamic)` · `Crop Ratio: 0.70` · `Resampling Quality: Lanczos-4`
+  `Zoom: Auto Dynamic` · `Crop Ratio: 0.70` · `Resampling: Lanczos-4`
 - **Strong Foreground Parallax / Architecture / Level Horizon (No Perspective Wobble):**
   Switch `Mode` to **`Translation + Horizon`** — removes X/Y jitter and keeps the horizon & vertical lines locked steady with zero zoom pumping or keystone warping (instant switch, no re-analysis!).
 
@@ -117,8 +117,9 @@ What `install.sh` does:
 
 ## 5. Performance & 4K Export Tips
 
-- **GPU Usage:** Enable **Show Diagnostics Overlay** briefly to verify which backend is active (`CUDA GPU`, `Vulkan GPU`, `OpenGL GPU`, or `CPU (Multi-Core SIMD)`).
-- **4K Timeline Scrubbing:** Leave **Resampling Quality** on the default `Auto (Fast Preview / Lanczos-4 Export)` — it uses ultra-fast direct multi-core Bilinear while editing and automatically renders full Lanczos-4 on Export.
+- **GPU Verification:** Check the **Engine** readout under **Acceleration** (`● GPU (CUDA)`, `● GPU (OpenGL)`, `● GPU (Vulkan)`, or `○ CPU (Multi-Core)`).
+- **4K Timeline Scrubbing on CPU-Only Machines:** On GPU systems, **Lanczos-4** is already fast; on CPU-only machines editing 4K, you can switch **Resampling** to `Bilinear` while cutting and switch back to `Lanczos-4` before export.
+- **Long Clips (Multi-Minute Footage):** Switch **Tracking** to `Fast` (640px proxy) before clicking **Stabilize** for faster analysis with full original output resolution.
 - **Faster 4K Exports in Lightworks:** In Lightworks **Project → Video → GPU Precision**, `32-bit float` transfers `132 MB` per 4K frame (`265 MB` round-trip on CPU-buffered OFX paths). If your source media is standard 8-bit or 10-bit footage and you don't require HDR float headroom, switching GPU Precision to **16-bit** (or **8-bit**) cuts memory transfer by **2×–4×** and speeds up 4K exports significantly.
 - **Trimmed Clips:** Apply LightFlow *after* making rough trims on long clips so analysis only tracks the frames you actually use.
 

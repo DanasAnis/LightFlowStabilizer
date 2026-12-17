@@ -17,18 +17,23 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
   - **Translation + Horizon (3-DOF Rigid):** Corrects X/Y shake and locks horizon/vertical roll (Z-axis rotation) with **zero zoom pumping and zero perspective warping** — great for architectural, horizon, and parallax shots where Perspective feels wobbly.
   - **Translation (2-DOF):** Corrects X/Y shake only — decoupled from roll so rotating shots never leak bogus shifts.
   - All four models are derived from one bidirectional optical-flow pass, so switching modes is instantaneous with no re-analysis.
-- **Cinematographic Path Optimization & Background Tracking (`v1.1`)**
-  - **Corridor-Constrained Cinematic L1 (Optimal Path):** Fast `O(N)` banded IRLS solver operating in `SL(3)` Lie-algebra space anticipates crop boundaries ahead of big jolts, pairs with **Gimbal Roll Smoothing** for dead-level horizons, and produces silky constant-velocity pans and ease-in/out.
-  - **Zero-Phase Gaussian:** Boundary-reflected low-pass smoothing for fast continuous action.
+- **Cinematographic Path Optimization & High-Speed Background Tracking (`v1.2`)**
+  - **Pipelined Multi-Threaded Optical Flow:** 3-stage pipeline overlaps host frame decoding with parallel frame preparation, reuses prebuilt LK Scharr derivative pyramids via a zero-allocation L1-cache micro-tile Shi-Tomasi corner detector, and throttles host progress updates for fast analysis on long clips.
+  - **Corridor-Constrained Cinematic L1:** Fast `O(N)` banded IRLS solver operating in `SL(3)` Lie-algebra space anticipates crop boundaries ahead of big jolts, pairs with **Gimbal Roll Smoothing** for dead-level horizons, and produces silky constant-velocity pans and ease-in/out.
+  - **Gaussian:** Boundary-reflected zero-phase low-pass smoothing for fast continuous action.
   - **Drift-Safe Camera Lock:** Median-anchored corridor-constrained L1 tripod lock with strict **effective magnification protection** — stays locked like a concrete tripod on handheld shots while resisting scale-drift zoom-ins when huge moving subjects (e.g. passing trains/cars) cross the frame.
-  - **Background-Focused Optical Flow & Keyframe Drift Anchoring:** 2-pass RANSAC automatically rejects fast-moving foreground clusters in favor of the static background, while periodic keyframe anchor verification eliminates long-shot sub-pixel drift.
+  - **Background-Focused Optical Flow & Keyframe Drift Anchoring:** Multi-tier RANSAC with temporal continuity automatically rejects fast-moving or expanding foreground clusters in favor of the static background, while periodic keyframe anchor verification eliminates long-shot sub-pixel drift.
   - **Rolling Shutter Dewarp:** Real-time velocity-compensated CMOS scanline jello/skew correction (`0.0–1.0`, zero extra GPU cost across CUDA, Vulkan, OpenGL, and CPU).
   - **Automatic Scene Cut Detection:** Splits trajectories cleanly at hard cuts so neighboring shots never affect each other.
 - **Original Video Quality Preservation**
   - **Native 32-bit Float (HDR/Log), 16-bit, and 8-bit Processing:** Optical flow runs on a CLAHE-enhanced luma proxy while final warping operates directly on full-resolution, full-bit-depth host frames without clamping HDR highlights (`> 1.0`).
-  - **Smart Auto Quality (`Fast Preview / Lanczos-4 Export`):** Automatically uses an ultra-fast direct multi-core Bilinear warper during interactive timeline editing/playback, and switches to full **Lanczos-4** (with a non-negative float ringing guard) on final Export unless overridden.
-  - **Exact Analytical Auto-Zoom & Cropping Ratio:** Computes the exact minimum zoom across all four projected corners so black borders never appear, while **Cropping Ratio** smoothly dampens isolated extreme jolts so one bad bump never ruins sharpness across the whole clip.
+  - **Lanczos-4 Default Resampling:** Defaults to full **Lanczos-4** (with a non-negative float ringing guard) for consistent WYSIWYG sharpness across timeline playback and export, with clean **Bicubic** and **Bilinear** options.
+  - **Exact Analytical Auto-Zoom & Crop Ratio:** Computes the exact minimum zoom across all four projected corners so black borders never appear, while **Crop Ratio** smoothly dampens isolated extreme jolts so one bad bump never ruins sharpness across the whole clip.
   - **Bit-Exact Passthrough:** Untouched or identity frames copy byte-for-byte with zero generational loss.
+- **Visual Overlays & Live Engine Readout**
+  - **Motion Guide Overlay:** Optional top-left translucent dark badge featuring a gentle coral-red shark silhouette inside a live-warped viewport frame (teal-green → amber → orange health border + live zoom & roll readout) so you can visually see how every slider affects stabilization in real time.
+  - **Diagnostics HUD:** Safe-crop border, center crosshair, and frame/zoom/backend telemetry banner.
+  - **Live Engine Indicator:** Compact read-only **Engine** line directly beneath **Acceleration** showing the active compute backend (`● GPU (CUDA)`, `● GPU (OpenGL)`, `● GPU (Vulkan)`, or `○ CPU (Multi-Core)`).
 - **Multi-Tier Cross-Vendor GPU Acceleration + Fast CPU Fallback**
   - **Tier 1 — Zero-Copy OpenFX CUDA & OpenGL:** Warps directly in VRAM when the host provides CUDA device pointers or OpenGL textures.
   - **Tier 2A — 4-Stream Pinned Async CUDA (NVIDIA):** Dynamically loads `libcuda.so.1` at runtime (no CUDA Toolkit required!) with embedded forward-compatible PTX (`sm_75+`).
@@ -113,8 +118,8 @@ Prebuilt, self-contained **Universal 2** (`arm64` + `x86_64`, macOS 12+) bundles
 
 1. Apply **VFX → Plugins → Stabilize → LightFlow Stabilizer** to a clip on your timeline.
 2. Click **Stabilize** — a progress bar tracks optical flow analysis across the clip (you can cancel anytime).
-3. Adjust **Mode**, **Smooth**, **Strength**, **Cropping Ratio**, **Camera Lock**, and **Zoom** live without re-analyzing.
-4. Drag **Compare Split Wipe** to inspect Stabilized (left) vs Original (right).
+3. Adjust **Mode** (defaults to **Similarity**), **Smooth**, **Strength**, **Crop Ratio**, **Camera Lock**, and **Zoom** live without re-analyzing.
+4. Drag **Split Wipe** to inspect Stabilized (left) vs Original (right), or toggle **Overlay → Motion Guide** to visualize live camera stabilization in the top-left corner.
 5. Export normally — your stabilization data is saved directly inside the Lightworks project.
 
 For a full walkthrough of every control, shooting recipes, and 4K export speed tips, read the **[User Guide](docs/USER_GUIDE.md)**.

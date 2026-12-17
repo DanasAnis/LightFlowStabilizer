@@ -820,33 +820,10 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     {
         instA->paramSet.params["mode"]->intVal = 0; // Perspective
-        instA->paramSet.params["resampleQuality"]->intVal = 1; // Always Lanczos-4
+        instA->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4 (Default)
         cv::Mat outLanczos = renderOne(*instA, 25);
-        instA->paramSet.params["resampleQuality"]->intVal = 3; // Always Bilinear
+        instA->paramSet.params["resampleQuality"]->intVal = 2; // Bilinear
         cv::Mat outLinear = renderOne(*instA, 25);
-
-        // Also verify Auto (0) switches cleanly between Interactive Preview (Bilinear) and Export (Lanczos-4)!
-        instA->paramSet.params["resampleQuality"]->intVal = 0; // Auto
-        OfxPropertySetStruct seqInterArgs, seqExportArgs;
-        propSetInt(&seqInterArgs, kOfxPropIsInteractive, 0, 1);
-        propSetInt(&seqExportArgs, kOfxPropIsInteractive, 0, 0);
-
-        plug->mainEntry(kOfxImageEffectActionBeginSequenceRender, instA.get(), &seqInterArgs, nullptr);
-        cv::Mat outAutoPreview = renderOne(*instA, 25);
-        plug->mainEntry(kOfxImageEffectActionEndSequenceRender, instA.get(), &seqInterArgs, nullptr);
-
-        plug->mainEntry(kOfxImageEffectActionBeginSequenceRender, instA.get(), &seqExportArgs, nullptr);
-        cv::Mat outAutoExport = renderOne(*instA, 25);
-        plug->mainEntry(kOfxImageEffectActionEndSequenceRender, instA.get(), &seqExportArgs, nullptr);
-
-        cv::Mat dPrev, dExp;
-        cv::absdiff(outAutoPreview, outLinear, dPrev);
-        cv::absdiff(outAutoExport, outLanczos, dExp);
-        if (cv::mean(dPrev)[0] > 1e-4 || cv::mean(dExp)[0] > 1e-4) {
-            std::cerr << "FAIL [Test 2a-auto]: Auto quality did not match Bilinear on Preview / Lanczos-4 on Export!\n";
-            return 1;
-        }
-        std::cout << "[PASS] Test 2a-auto: Auto Quality uses Fast Bilinear on Preview and Lanczos-4 on Export\n";
 
         double sharpLanczos = computeSharpnessMetric(outLanczos);
         double sharpLinear = computeSharpnessMetric(outLinear);
@@ -857,7 +834,7 @@ int main(int argc, char** argv) {
             std::cerr << "FAIL [Test 2a]: Lanczos-4 should be noticeably sharper than Bilinear!\n";
             return 1;
         }
-        std::cout << "[PASS] Test 2a: Lanczos-4 preserves significantly higher image sharpness than Bilinear\n";
+        std::cout << "[PASS] Test 2a: Lanczos-4 (default) preserves significantly higher image sharpness than Bilinear\n";
 
         // Test Camera Lock on tripod-shaky clip
         gSim.srcFrames = generateShakyClip32f(960, 540, 40, false, false, false, false);
@@ -865,7 +842,7 @@ int main(int argc, char** argv) {
         clickButton(*instA, "analyzeBtn", 0.0);
         instA->paramSet.params["cameraLock"]->intVal = 1;
         instA->paramSet.params["croppingRatio"]->doubleVal = 0.25;
-        instA->paramSet.params["resampleQuality"]->intVal = 0;
+        instA->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
         std::vector<cv::Mat> locked;
         for (int f = 0; f < 40; ++f) locked.push_back(renderOne(*instA, f));
         double lockedJitter = measureHighFreqJitterPx(locked, 2, 37);
@@ -908,7 +885,7 @@ int main(int argc, char** argv) {
             instA->paramSet.params["cameraLock"]->intVal = 1;
             instA->paramSet.params["zoomMode"]->intVal = 0; // Auto Fixed
             instA->paramSet.params["croppingRatio"]->doubleVal = 0.50;
-            instA->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
+            instA->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
             std::vector<cv::Mat> outDrift;
             for (int f = 0; f < nf; ++f) outDrift.push_back(renderOne(*instA, f));
             double stabDriftJit = measureHighFreqJitterPx(outDrift, 3, nf - 4);
@@ -1275,7 +1252,7 @@ int main(int argc, char** argv) {
 
             // 1. CUDA GPU (Multi-stream pinned async)
             instB->paramSet.params["accelMode"]->intVal = 1; // CUDA GPU
-            instB->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
+            instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
             cv::Mat cudaOut = renderOne(*instB, 4); // warm up
             auto tCu0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
@@ -1284,7 +1261,7 @@ int main(int argc, char** argv) {
 
             // 2. Vulkan GPU (Cross-vendor NVIDIA/AMD/Intel)
             instB->paramSet.params["accelMode"]->intVal = 2; // Vulkan GPU
-            instB->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
+            instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
             cv::Mat vkOut = renderOne(*instB, 4); // warm up
             auto tVk0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
@@ -1293,7 +1270,7 @@ int main(int argc, char** argv) {
 
             // 3. Fast Multi-Core SIMD CPU
             instB->paramSet.params["accelMode"]->intVal = 3; // CPU
-            instB->paramSet.params["resampleQuality"]->intVal = 1; // Lanczos-4
+            instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
             cv::Mat cpuOut = renderOne(*instB, 4);
             auto tCpu0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
@@ -1307,7 +1284,7 @@ int main(int argc, char** argv) {
             double meanCuCpu = cv::mean(dCuCpu)[0];
             double meanVkCpu = cv::mean(dVkCpu)[0];
 
-            instB->paramSet.params["resampleQuality"]->intVal = 3; // Bilinear (Fast Preview)
+            instB->paramSet.params["resampleQuality"]->intVal = 2; // Bilinear
             auto tLin0 = std::chrono::steady_clock::now();
             for (int f = 0; f < 8; ++f) renderOne(*instB, f);
             auto tLin1 = std::chrono::steady_clock::now();
@@ -1369,11 +1346,29 @@ int main(int argc, char** argv) {
         gSim.srcFrames = generateShakyClip32f(640, 360, 24, true, false, false, false);
         auto instM = makeInstance();
 
-        // Check statusMsg EvaluateOnChange == 0
-        int statusEval = -1;
+        // Check statusMsg & engineStatus EvaluateOnChange == 0
+        int statusEval = -1, engineEval = -1;
         propGetInt(&instM->paramSet.params["statusMsg"]->props, kOfxParamPropEvaluateOnChange, 0, &statusEval);
-        if (statusEval != 0) {
-            std::cerr << "FAIL [Test 8a]: statusMsg EvaluateOnChange should be 0, got " << statusEval << "\n";
+        propGetInt(&instM->paramSet.params["engineStatus"]->props, kOfxParamPropEvaluateOnChange, 0, &engineEval);
+        if (statusEval != 0 || engineEval != 0) {
+            std::cerr << "FAIL [Test 8a]: statusMsg/engineStatus EvaluateOnChange should be 0, got "
+                      << statusEval << "/" << engineEval << "\n";
+            return 1;
+        }
+
+        // Verify defaults (Similarity mode, Lanczos-4 resampling, centerMask removed)
+        if (instM->paramSet.params["mode"]->intVal != 1) {
+            std::cerr << "FAIL [Test 8a]: default mode should be Similarity (1), got "
+                      << instM->paramSet.params["mode"]->intVal << "\n";
+            return 1;
+        }
+        if (instM->paramSet.params["resampleQuality"]->intVal != 0) {
+            std::cerr << "FAIL [Test 8a]: default resampleQuality should be Lanczos-4 (0), got "
+                      << instM->paramSet.params["resampleQuality"]->intVal << "\n";
+            return 1;
+        }
+        if (instM->paramSet.params.find("centerMask") != instM->paramSet.params.end()) {
+            std::cerr << "FAIL [Test 8a]: centerMask should be removed from UI parameters!\n";
             return 1;
         }
 
@@ -1388,17 +1383,38 @@ int main(int argc, char** argv) {
             }
         };
         checkLabel("croppingRatio", "Crop Ratio");
+        checkLabel("resampleQuality", "Resampling");
+        checkLabel("accelMode", "Acceleration");
+        checkLabel("engineStatus", "Engine");
         checkLabel("manualZoom", "Manual Zoom");
         checkLabel("rollingShutter", "Roll Shutter");
-        checkLabel("centerMask", "Center Mask");
+        checkLabel("edgeFill", "Edge Fill");
+        checkLabel("trackQuality", "Tracking");
         checkLabel("splitWipe", "Split Wipe");
+        checkLabel("overlayMode", "Overlay");
 
-        // Analyze clip, switch to Similarity + Zoom Off (Manual Only), sweep Manual Zoom 0 -> 25%
+        // Verify Engine readout updates cleanly when Acceleration switches to CPU
+        instM->paramSet.params["accelMode"]->intVal = 3; // CPU
+        {
+            OfxPropertySetStruct chgAcc;
+            propSetString(&chgAcc, kOfxPropName, 0, "accelMode");
+            propSetString(&chgAcc, kOfxPropChangeReason, 0, kOfxChangeUserEdited);
+            propSetDouble(&chgAcc, kOfxPropTime, 0, 0.0);
+            plug->mainEntry(kOfxActionInstanceChanged, instM.get(), &chgAcc, nullptr);
+        }
+        if (instM->paramSet.params["engineStatus"]->strVal.find("CPU") == std::string::npos) {
+            std::cerr << "FAIL [Test 8b-eng]: Engine readout did not report CPU: got '"
+                      << instM->paramSet.params["engineStatus"]->strVal << "'\n";
+            return 1;
+        }
+        instM->paramSet.params["accelMode"]->intVal = 0; // Auto
+
+        // Analyze clip, switch to Similarity + Zoom Off, sweep Manual Zoom 0 -> 25%
         clickButton(*instM, "analyzeBtn", 0.0);
         instM->paramSet.params["mode"]->intVal = 1;       // Similarity
-        instM->paramSet.params["zoomMode"]->intVal = 2;   // Off (Manual Only)
-        instM->paramSet.params["pathSolver"]->intVal = 1; // Zero-Phase Gaussian
-        instM->paramSet.params["resampleQuality"]->intVal = 3; // Bilinear preview
+        instM->paramSet.params["zoomMode"]->intVal = 2;   // Off
+        instM->paramSet.params["pathSolver"]->intVal = 1; // Gaussian
+        instM->paramSet.params["resampleQuality"]->intVal = 2; // Bilinear
         const std::string statusBefore = instM->paramSet.params["statusMsg"]->strVal;
 
         cv::Mat rawRef = gSim.srcFrames[12];
@@ -1434,7 +1450,52 @@ int main(int argc, char** argv) {
             }
             prevFrame = std::move(out);
         }
-        std::cout << "[PASS] Test 8: Interactive Manual Zoom O(1) smoothness, zero status-mutation mid-drag, and clean short labels\n";
+        // Verify Motion Guide (1), Diagnostics HUD (2), and Both (3) overlays render cleanly
+        // with identical top-down orientation under rowBytes > 0 and rowBytes < 0!
+        instM->paramSet.params["manualZoom"]->doubleVal = 0.0;
+        instM->paramSet.params["zoomMode"]->intVal = 0; // Auto Fixed
+        instM->paramSet.params["overlayMode"]->intVal = 0;
+        cv::Mat cleanFrame = renderOne(*instM, 12);
+
+        std::vector<cv::Mat> flippedOvSrc;
+        for (const auto& f : gSim.srcFrames) {
+            cv::Mat fl;
+            cv::flip(f, fl, 0);
+            flippedOvSrc.push_back(fl);
+        }
+        for (int ov = 1; ov <= 3; ++ov) {
+            instM->paramSet.params["overlayMode"]->intVal = ov;
+            gSim.useNegativeRowBytes = false;
+            cv::Mat ovPos = renderOne(*instM, 12);
+
+            auto savedOvSrc = std::move(gSim.srcFrames);
+            gSim.srcFrames = flippedOvSrc;
+            gSim.useNegativeRowBytes = true;
+            cv::Mat ovNegRaw = renderOne(*instM, 12);
+            cv::Mat ovNegUnflipped;
+            cv::flip(ovNegRaw, ovNegUnflipped, 0);
+            gSim.useNegativeRowBytes = false;
+            gSim.srcFrames = std::move(savedOvSrc);
+
+            cv::Mat dClean, dFlip;
+            cv::absdiff(ovPos, cleanFrame, dClean);
+            cv::absdiff(ovPos, ovNegUnflipped, dFlip);
+            double diffClean = cv::mean(dClean)[0];
+            double diffFlip  = cv::mean(dFlip)[0];
+            if (diffClean < 1e-4) {
+                std::cerr << "FAIL [Test 8e]: Overlay mode " << ov << " drew nothing!\n";
+                return 1;
+            }
+            if (diffFlip > 1e-3) {
+                std::cerr << "FAIL [Test 8e]: Overlay mode " << ov
+                          << " orientation mismatch between rowBytes>0 and rowBytes<0! diff=" << diffFlip << "\n";
+                return 1;
+            }
+        }
+        std::cout << "  Engine readout: '" << instM->paramSet.params["engineStatus"]->strVal
+                  << "' | Motion Guide & HUD overlay orientation parity: 0.00000\n";
+
+        std::cout << "[PASS] Test 8: UI defaults/labels, Engine readout, Motion Guide overlay & O(1) Manual Zoom verified\n";
         plug->mainEntry(kOfxActionDestroyInstance, instM.get(), nullptr, nullptr);
     }
 

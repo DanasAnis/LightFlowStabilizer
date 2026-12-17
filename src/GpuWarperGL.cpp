@@ -484,7 +484,8 @@ bool GpuWarperGL::renderTexture(uint32_t srcTexId,
     gGL.Uniform1i(gGL.GetUniformLocation(prog, "uQuality"), static_cast<int>(opts.quality));
     gGL.Uniform1i(gGL.GetUniformLocation(prog, "uEdgeFill"), static_cast<int>(opts.edgeFill));
     gGL.Uniform1f(gGL.GetUniformLocation(prog, "uSplitWipe"), static_cast<float>(opts.splitWipe));
-    gGL.Uniform1i(gGL.GetUniformLocation(prog, "uShowGuides"), opts.showOverlay ? 1 : 0);
+    gGL.Uniform1i(gGL.GetUniformLocation(prog, "uShowGuides"),
+                  (opts.overlayMode != OverlayMode::Off) ? 1 : 0);
     gGL.Uniform1f(gGL.GetUniformLocation(prog, "uAppliedZoom"), static_cast<float>(solved.appliedZoom));
     gGL.Uniform1i(gGL.GetUniformLocation(prog, "uClamped"), (solved.dampingAlpha < 0.99) ? 1 : 0);
 

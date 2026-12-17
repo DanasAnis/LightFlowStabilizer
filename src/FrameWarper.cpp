@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace lfstab {
 
@@ -365,7 +367,267 @@ cv::Scalar makeColor(int bitDepth, double r, double g, double b, double a) {
     return cv::Scalar(r * 255.0, g * 255.0, b * 255.0, a * 255.0);
 }
 
-void drawDiagnostics(const ImageView& dst, const SolvedFrame& solved, const std::string& hudText) {
+// Alpha-composite a top-down 8-bit RGBA overlay patch onto an OpenFX ImageView (8u, 16u, or 32f),
+// automatically handling both OFX bottom-up (rowBytes > 0) and top-down (rowBytes < 0) layouts.
+void compositeOverlayPatch(const ImageView& dst, const cv::Mat& patchRgba, int topLeftX, int topLeftY) {
+    if (patchRgba.empty() || patchRgba.type() != CV_8UC4) return;
+    const int w = dst.width;
+    const int h = dst.height;
+    const int pw = patchRgba.cols;
+    const int ph = patchRgba.rows;
+    const bool dstRow0IsBottom = !dst.bottomUp;
+
+    const int x0 = std::max(0, topLeftX);
+    const int y0 = std::max(0, topLeftY);
+    const int x1 = std::min(w, topLeftX + pw);
+    const int y1 = std::min(h, topLeftY + ph);
+    if (x0 >= x1 || y0 >= y1) return;
+
+    cv::Mat dstMat = dst.mat;
+    for (int sy = y0; sy < y1; ++sy) {
+        const int py = sy - topLeftY;
+        const int dstRowY = dstRow0IsBottom ? (h - 1 - sy) : sy;
+        const uint8_t* pRow = patchRgba.ptr<uint8_t>(py);
+
+        if (dst.bitDepth == 32) {
+            float* dRow = dstMat.ptr<float>(dstRowY);
+            for (int sx = x0; sx < x1; ++sx) {
+                const int px = sx - topLeftX;
+                const uint8_t a8 = pRow[px * 4 + 3];
+                if (a8 == 0) continue;
+                const float a = static_cast<float>(a8) * (1.0f / 255.0f);
+                const float invA = 1.0f - a;
+                float* d = dRow + sx * 4;
+                d[0] = d[0] * invA + (static_cast<float>(pRow[px * 4 + 0]) * (1.0f / 255.0f)) * a;
+                d[1] = d[1] * invA + (static_cast<float>(pRow[px * 4 + 1]) * (1.0f / 255.0f)) * a;
+                d[2] = d[2] * invA + (static_cast<float>(pRow[px * 4 + 2]) * (1.0f / 255.0f)) * a;
+                d[3] = std::max(d[3], a);
+            }
+        } else if (dst.bitDepth == 16) {
+            uint16_t* dRow = dstMat.ptr<uint16_t>(dstRowY);
+            for (int sx = x0; sx < x1; ++sx) {
+                const int px = sx - topLeftX;
+                const uint8_t a8 = pRow[px * 4 + 3];
+                if (a8 == 0) continue;
+                const float a = static_cast<float>(a8) * (1.0f / 255.0f);
+                const float invA = 1.0f - a;
+                uint16_t* d = dRow + sx * 4;
+                for (int c = 0; c < 3; ++c) {
+                    float srcVal = static_cast<float>(pRow[px * 4 + c]) * 257.0f;
+                    float outVal = static_cast<float>(d[c]) * invA + srcVal * a;
+                    d[c] = static_cast<uint16_t>(std::clamp(outVal + 0.5f, 0.0f, 65535.0f));
+                }
+                const uint16_t a16 = static_cast<uint16_t>(a8) * 257u;
+                if (a16 > d[3]) d[3] = a16;
+            }
+        } else {
+            uint8_t* dRow = dstMat.ptr<uint8_t>(dstRowY);
+            for (int sx = x0; sx < x1; ++sx) {
+                const int px = sx - topLeftX;
+                const uint8_t a8 = pRow[px * 4 + 3];
+                if (a8 == 0) continue;
+                const uint32_t a = a8;
+                const uint32_t invA = 255u - a;
+                uint8_t* d = dRow + sx * 4;
+                d[0] = static_cast<uint8_t>((d[0] * invA + pRow[px * 4 + 0] * a + 127u) / 255u);
+                d[1] = static_cast<uint8_t>((d[1] * invA + pRow[px * 4 + 1] * a + 127u) / 255u);
+                d[2] = static_cast<uint8_t>((d[2] * invA + pRow[px * 4 + 2] * a + 127u) / 255u);
+                if (a8 > d[3]) d[3] = a8;
+            }
+        }
+    }
+}
+
+// Draw top-left Motion Guide badge: semi-transparent dark rounded card containing a static home
+// reference frame and a live-warped minimalist shark emblem + miniature frame driven by the exact
+// stabilizer transform, making pan/tilt/roll/zoom/perspective corrections visually intuitive.
+// Returns the bottom Y screen coordinate (top-down) of the badge so stacked HUD banners never overlap.
+int drawMotionGuide(const ImageView& dst, const SolvedFrame& solved) {
+    const int w = dst.width;
+    const int h = dst.height;
+    const int bx = std::max(14, w / 48);
+    const int by = std::max(14, h / 32);
+    const int badgeH = std::clamp(static_cast<int>(std::round(h * 0.165)), 76, 280);
+    const int badgeW = std::clamp(static_cast<int>(std::round(badgeH * 1.58)), 120, std::max(120, w - 2 * bx));
+    if (bx + badgeW > w || by + badgeH > h) return by;
+
+    cv::Mat patch(badgeH, badgeW, CV_8UC4, cv::Scalar(0, 0, 0, 0));
+
+    // 1. Anti-aliased rounded semi-transparent dark slate card + crisp border
+    const float rad = static_cast<float>(std::max(8, badgeH / 10));
+    const float halfW = 0.5f * static_cast<float>(badgeW);
+    const float halfH = 0.5f * static_cast<float>(badgeH);
+    const float innerW = halfW - rad - 1.0f;
+    const float innerH = halfH - rad - 1.0f;
+    const float borderW = std::max(1.2f, static_cast<float>(badgeH) / 96.0f);
+
+    for (int y = 0; y < badgeH; ++y) {
+        uint8_t* row = patch.ptr<uint8_t>(y);
+        const float dy = std::abs(static_cast<float>(y) + 0.5f - halfH) - innerH;
+        const float qy = std::max(dy, 0.0f);
+        for (int x = 0; x < badgeW; ++x) {
+            const float dx = std::abs(static_cast<float>(x) + 0.5f - halfW) - innerW;
+            const float qx = std::max(dx, 0.0f);
+            const float sdf = std::hypot(qx, qy) + std::min(std::max(dx, dy), 0.0f) - rad;
+            const float cov = std::clamp(0.5f - sdf, 0.0f, 1.0f);
+            if (cov <= 0.001f) continue;
+
+            // Subtle crisp border along the outer rim
+            const float borderAmt = std::clamp(1.0f - std::abs(sdf + borderW * 0.5f) / (borderW * 0.75f), 0.0f, 1.0f);
+            const float bgR = 14.0f, bgG = 18.0f, bgB = 26.0f, bgA = 184.0f; // ~72% opacity dark card
+            const float brR = 165.0f, brG = 195.0f, brB = 225.0f, brA = 115.0f;
+
+            const float r = bgR * (1.0f - borderAmt * 0.65f) + brR * (borderAmt * 0.65f);
+            const float g = bgG * (1.0f - borderAmt * 0.65f) + brG * (borderAmt * 0.65f);
+            const float b = bgB * (1.0f - borderAmt * 0.65f) + brB * (borderAmt * 0.65f);
+            const float a = std::max(bgA, brA * borderAmt) * cov;
+
+            row[x * 4 + 0] = static_cast<uint8_t>(std::clamp(r, 0.0f, 255.0f));
+            row[x * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0.0f, 255.0f));
+            row[x * 4 + 2] = static_cast<uint8_t>(std::clamp(b, 0.0f, 255.0f));
+            row[x * 4 + 3] = static_cast<uint8_t>(std::clamp(a, 0.0f, 255.0f));
+        }
+    }
+
+    // 2. Compute forward stabilization transform (source -> stabilized output) in canonical top-down space
+    cv::Matx33d H_fwd = cv::Matx33d::eye();
+    double det = cv::determinant(solved.invWarpNorm);
+    if (std::isfinite(det) && std::abs(det) > 1e-10) {
+        H_fwd = normalizeH22(solved.invWarpNorm.inv());
+    }
+
+    const double rollRad = std::atan2(H_fwd(1, 0), H_fwd(0, 0));
+    const double rollDeg = rollRad * (180.0 / kPi);
+    const double zoomPct = std::max(0.0, (solved.appliedZoom - 1.0) * 100.0);
+
+    // Draw area inside badge (upper 78% for motion viewport, lower 22% for compact telemetry)
+    const int footH = std::max(16, badgeH / 5);
+    const int stageH = badgeH - footH;
+    const double cx = 0.5 * static_cast<double>(badgeW);
+    const double cy = 0.52 * static_cast<double>(stageH);
+    const double refHalfW = static_cast<double>(badgeW) * 0.34;
+    const double aspect = static_cast<double>(w) / static_cast<double>(std::max(1, h));
+    const double refHalfH = std::min(static_cast<double>(stageH) * 0.36, refHalfW / std::max(0.5, aspect));
+    const double sScale = refHalfW; // normalized [-1..1] maps to [-refHalfW..+refHalfW]
+
+    const int thinLine = std::max(1, badgeH / 110);
+    const int medLine  = std::max(1, badgeH / 70);
+
+    // Static reference home frame + subtle crosshair (unstabilized neutral anchor)
+    const cv::Scalar refCol(145, 168, 194, 105);
+    const int rx0 = static_cast<int>(std::round(cx - refHalfW));
+    const int ry0 = static_cast<int>(std::round(cy - refHalfH));
+    const int rx1 = static_cast<int>(std::round(cx + refHalfW));
+    const int ry1 = static_cast<int>(std::round(cy + refHalfH));
+    cv::rectangle(patch, cv::Point(rx0, ry0), cv::Point(rx1, ry1), refCol, thinLine, cv::LINE_AA);
+    const int crossArm = std::max(4, static_cast<int>(std::round(refHalfH * 0.22)));
+    cv::line(patch, cv::Point(static_cast<int>(cx) - crossArm, static_cast<int>(cy)),
+             cv::Point(static_cast<int>(cx) + crossArm, static_cast<int>(cy)), refCol, thinLine, cv::LINE_AA);
+    cv::line(patch, cv::Point(static_cast<int>(cx), static_cast<int>(cy) - crossArm),
+             cv::Point(static_cast<int>(cx), static_cast<int>(cy) + crossArm), refCol, thinLine, cv::LINE_AA);
+
+    // Helper: map a point in canonical normalized source coords through the live stabilizer transform
+    // into the badge stage (magnifies subtle translation slightly so gentle handheld shake is legible)
+    const double txDisplayGain = 1.65;
+    cv::Matx33d H_vis = H_fwd;
+    H_vis(0, 2) = std::clamp(H_fwd(0, 2) * txDisplayGain, -0.45, 0.45);
+    H_vis(1, 2) = std::clamp(H_fwd(1, 2) * txDisplayGain, -0.35, 0.35);
+
+    auto mapPt = [&](double nx, double ny) -> cv::Point {
+        double wx = H_vis(0, 0) * nx + H_vis(0, 1) * ny + H_vis(0, 2);
+        double wy = H_vis(1, 0) * nx + H_vis(1, 1) * ny + H_vis(1, 2);
+        double wz = H_vis(2, 0) * nx + H_vis(2, 1) * ny + H_vis(2, 2);
+        if (!std::isfinite(wz) || std::abs(wz) < 0.25) wz = (wz < 0.0) ? -0.25 : 0.25;
+        double ox = cx + (wx / wz) * sScale;
+        double oy = cy + (wy / wz) * sScale;
+        return cv::Point(
+            static_cast<int>(std::round(std::clamp(ox, 4.0, static_cast<double>(badgeW - 5)))),
+            static_cast<int>(std::round(std::clamp(oy, 4.0, static_cast<double>(stageH - 3))))
+        );
+    };
+
+    const bool heavyClamp = (solved.dampingAlpha < 0.65);
+    const bool clamped    = (solved.dampingAlpha < 0.99);
+    // Live warped viewport frame carries the stabilization health indicator (green -> amber -> orange),
+    // while Lucy the shark wears a gentle Lightworks coral-red so the two never conflict.
+    const cv::Scalar accentCol = heavyClamp ? cv::Scalar(255, 118, 56, 240)
+                               : clamped    ? cv::Scalar(255, 198, 42, 240)
+                                            : cv::Scalar(64, 232, 152, 240);
+    const cv::Scalar sharkFill = cv::Scalar(220, 82, 82, 232);
+    const cv::Scalar sharkEdge = cv::Scalar(255, 164, 156, 238);
+
+    // 3. Live warped miniature frame outline (shows pan, tilt, roll, zoom & perspective keystone!)
+    const double normHalfH = refHalfH / std::max(1.0, sScale);
+    std::vector<cv::Point> liveFrame = {
+        mapPt(-1.0, -normHalfH),
+        mapPt( 1.0, -normHalfH),
+        mapPt( 1.0,  normHalfH),
+        mapPt(-1.0,  normHalfH)
+    };
+    cv::polylines(patch, liveFrame, true, accentCol, medLine, cv::LINE_AA);
+
+    // 4. Live warped minimalist geometric shark silhouette (gentle Lightworks red homage)
+    static const std::array<std::pair<double, double>, 20> kSharkPoly = {{
+        { 0.72, -0.02}, // snout tip
+        { 0.54, -0.13}, // forehead
+        { 0.30, -0.18}, // upper back
+        { 0.12, -0.20}, // dorsal front base
+        {-0.08, -0.44}, // dorsal fin peak
+        {-0.10, -0.19}, // dorsal rear notch
+        {-0.34, -0.13}, // rear back
+        {-0.52, -0.06}, // tail peduncle top
+        {-0.74, -0.32}, // upper tail fin tip
+        {-0.63, -0.02}, // tail fork
+        {-0.69,  0.24}, // lower tail fin tip
+        {-0.50,  0.08}, // tail peduncle bottom
+        {-0.27,  0.12}, // rear belly
+        {-0.21,  0.20}, // pelvic fin tip
+        {-0.13,  0.13}, // mid belly
+        { 0.02,  0.15}, // pectoral rear base
+        {-0.07,  0.33}, // pectoral fin tip
+        { 0.19,  0.15}, // pectoral front base
+        { 0.46,  0.11}, // lower jaw
+        { 0.62,  0.04}  // mouth curve
+    }};
+
+    const double sharkScale = std::min(0.86, normHalfH / 0.46);
+    std::vector<cv::Point> sharkPts;
+    sharkPts.reserve(kSharkPoly.size());
+    for (const auto& pt : kSharkPoly) {
+        sharkPts.push_back(mapPt(pt.first * sharkScale, pt.second * sharkScale));
+    }
+    const cv::Point* ptsArr = sharkPts.data();
+    int nPts = static_cast<int>(sharkPts.size());
+    cv::fillPoly(patch, &ptsArr, &nPts, 1, sharkFill, cv::LINE_AA);
+    cv::polylines(patch, sharkPts, true, sharkEdge, thinLine, cv::LINE_AA);
+
+    // Crisp shark eye dot
+    cv::Point eyePt = mapPt(0.50 * sharkScale, -0.04 * sharkScale);
+    const int eyeRad = std::max(1, badgeH / 64);
+    cv::circle(patch, eyePt, eyeRad, cv::Scalar(20, 18, 24, 245), cv::FILLED, cv::LINE_AA);
+
+    // 5. Compact telemetry footer: Zoom % and Roll angle (with crisp vector degree symbol)
+    char footBuf[64];
+    std::snprintf(footBuf, sizeof(footBuf), "Z %+.1f%%   R %+.1f", zoomPct, rollDeg);
+    const double fScale = std::clamp(static_cast<double>(badgeH) / 305.0, 0.30, 0.85);
+    const int fThick = std::max(1, static_cast<int>(std::round(fScale * 1.9)));
+    int baseLine = 0;
+    cv::Size tSz = cv::getTextSize(footBuf, cv::FONT_HERSHEY_SIMPLEX, fScale, fThick, &baseLine);
+    const int degRad = std::max(1, static_cast<int>(std::round(fScale * 3.5)));
+    const int totalW = tSz.width + degRad * 3;
+    const int tx = std::max(6, (badgeW - totalW) / 2);
+    const int ty = badgeH - std::max(5, (footH - tSz.height) / 2) - 1;
+    cv::putText(patch, footBuf, cv::Point(tx, ty), cv::FONT_HERSHEY_SIMPLEX, fScale,
+                cv::Scalar(228, 238, 248, 235), fThick, cv::LINE_AA);
+    // Tiny vector degree circle right after the roll angle
+    cv::circle(patch, cv::Point(tx + tSz.width + degRad + 2, ty - tSz.height + degRad + 1),
+               degRad, cv::Scalar(228, 238, 248, 235), std::max(1, thinLine), cv::LINE_AA);
+
+    compositeOverlayPatch(dst, patch, bx, by);
+    return by + badgeH;
+}
+
+void drawDiagnostics(const ImageView& dst, const SolvedFrame& solved, const std::string& hudText, int topOffsetY = 0) {
     cv::Mat canvas = dst.mat;
     const int w = dst.width;
     const int h = dst.height;
@@ -402,12 +664,12 @@ void drawDiagnostics(const ImageView& dst, const SolvedFrame& solved, const std:
         cv::Size tSize = cv::getTextSize(hudText, cv::FONT_HERSHEY_SIMPLEX, fontScale, textThick, &baseline);
 
         int pad = std::max(8, w / 160);
-        int bx = pad * 2;
-        int by = pad * 2;
+        int bx = std::max(14, w / 48);
+        int by = (topOffsetY > 0) ? (topOffsetY + pad) : std::max(14, h / 32);
         int bw = std::min(w - 2 * bx, tSize.width + pad * 2);
-        int bh = std::min(h - 2 * by, tSize.height + baseline + pad * 2);
+        int bh = std::min(h - by - pad, tSize.height + baseline + pad * 2);
 
-        if (bw > 10 && bh > 10) {
+        if (bw > 10 && bh > 10 && by + bh <= h) {
             cv::Mat banner(bh, bw, canvas.type(), darkBg);
             cv::putText(banner, hudText,
                         cv::Point(pad, tSize.height + pad),
@@ -422,6 +684,17 @@ void drawDiagnostics(const ImageView& dst, const SolvedFrame& solved, const std:
                 banner.copyTo(canvas(dstRect));
             }
         }
+    }
+}
+
+void drawSelectedOverlay(const ImageView& dst, const SolvedFrame& solved, const WarpRenderOptions& opts) {
+    if (opts.overlayMode == OverlayMode::Off) return;
+    int badgeBottomY = 0;
+    if (opts.overlayMode == OverlayMode::MotionGuide || opts.overlayMode == OverlayMode::Both) {
+        badgeBottomY = drawMotionGuide(dst, solved);
+    }
+    if (opts.overlayMode == OverlayMode::DiagnosticsHud || opts.overlayMode == OverlayMode::Both) {
+        drawDiagnostics(dst, solved, opts.hudText, badgeBottomY);
     }
 }
 
@@ -477,8 +750,8 @@ void FrameWarper::renderFrame(const ImageView& src,
     if (src.width == dst.width && src.height == dst.height && isNearlyIdentity(H_inv_px)) {
         copyExact(src, dst);
         if (outBackendUsed) *outBackendUsed = "Passthrough";
-        if (opts.showOverlay) {
-            drawDiagnostics(dst, solved, opts.hudText);
+        if (opts.overlayMode != OverlayMode::Off) {
+            drawSelectedOverlay(dst, solved, opts);
         }
         return;
     }
@@ -595,8 +868,8 @@ void FrameWarper::renderFrame(const ImageView& src,
         }
     }
 
-    if (opts.showOverlay) {
-        drawDiagnostics(dst, solved, opts.hudText);
+    if (opts.overlayMode != OverlayMode::Off) {
+        drawSelectedOverlay(dst, solved, opts);
     }
 }
 

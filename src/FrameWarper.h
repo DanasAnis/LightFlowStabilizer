@@ -15,12 +15,19 @@ enum class AccelMode : int {
     ForceCpu    = 3  // Fast Multi-Core SIMD CPU only
 };
 
+enum class OverlayMode : int {
+    Off            = 0, // Clean video output (default)
+    MotionGuide    = 1, // Top-left live-warped visual stabilizer motion badge
+    DiagnosticsHud = 2, // Safe-crop frame guide, center crosshair & text telemetry banner
+    Both           = 3  // Motion Guide + Diagnostics HUD
+};
+
 struct WarpRenderOptions {
     ResampleQuality quality{ResampleQuality::Lanczos4};
     EdgeFillMode edgeFill{EdgeFillMode::Black};
     AccelMode accelMode{AccelMode::AutoGpu};
     double splitWipe{1.0};    // 0.0..1.0 (left = stabilized, right = original)
-    bool showOverlay{false};
+    OverlayMode overlayMode{OverlayMode::Off};
     std::string hudText;
 };
 

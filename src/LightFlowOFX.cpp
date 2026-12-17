@@ -19,17 +19,21 @@
 #include "ofxProperty.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -58,13 +62,13 @@ constexpr const char* kParamStrength       = "strength";
 constexpr const char* kParamPathSolver     = "pathSolver";
 constexpr const char* kParamResampleQual   = "resampleQuality";
 constexpr const char* kParamAccelMode      = "accelMode";
+constexpr const char* kParamEngineStatus   = "engineStatus";
 constexpr const char* kParamManualZoom     = "manualZoom";
 constexpr const char* kParamRollingShutter = "rollingShutter";
 constexpr const char* kParamEdgeFill       = "edgeFill";
 constexpr const char* kParamTrackQuality   = "trackQuality";
-constexpr const char* kParamCenterMask     = "centerMask";
 constexpr const char* kParamSplitWipe      = "splitWipe";
-constexpr const char* kParamShowOverlay    = "showOverlay";
+constexpr const char* kParamOverlayMode    = "overlayMode";
 constexpr const char* kParamMotionData     = "motionData";
 constexpr const char* kParamAnalysisRev    = "analysisRevision";
 
@@ -169,16 +173,13 @@ struct PluginInstanceData {
     bool hasSolved{false};
     SolvedTrajectory solved;
 
-    // Last analyzed clip range / status
+    // Last analyzed clip range / status / active acceleration engine readout
     int analyzedStart{0};
     int analyzedEnd{0};
     std::string statusText{"Not analyzed - Click Stabilize"};
-    std::string lastBackend{"CPU"};
-
-    // Sequence render state (used by Auto Quality to pick Fast Bilinear during interactive
-    // playback/scrubbing and Highest Quality Lanczos-4 during Export/final renders!)
-    bool inSequenceRender{false};
-    bool sequenceInteractive{true};
+    std::string lastBackend{};
+    std::string engineText{"Auto (Ready)"};
+    bool dirtyEngineParam{false};
 
     // Zero-copy OpenFX OpenGL GPU warper (bound to host GL context)
     GpuWarperGL glWarper;
@@ -386,24 +387,61 @@ TemporalProbeResult probeTemporalFetch(OfxImageClipHandle srcClip, int f0, int f
     return TemporalProbeResult::StaticSameFrame;
 }
 
+// Format concise active engine indicator for the read-only Engine UI field.
+// Uses explicit UTF-8 escapes for ● (U+25CF, GPU active) and ○ (U+25CB, CPU active)
+// so MSVC/Clang/GCC emit identical UTF-8 across Linux, Windows, and macOS.
+std::string formatEngineIndicatorFromBackend(const std::string& backend) {
+    if (backend.find("CUDA") != std::string::npos)   return "\xE2\x97\x8F GPU (CUDA)";
+    if (backend.find("OpenGL") != std::string::npos) return "\xE2\x97\x8F GPU (OpenGL)";
+    if (backend.find("Vulkan") != std::string::npos) return "\xE2\x97\x8F GPU (Vulkan)";
+    if (backend.find("CPU") != std::string::npos)    return "\xE2\x97\x8B CPU (Multi-Core)";
+    return "";
+}
+
+std::string resolveEngineIndicator(AccelMode accelMode, const std::string& lastBackend = "") {
+    if (accelMode == AccelMode::ForceCpu) {
+        return "\xE2\x97\x8B CPU (Multi-Core)";
+    }
+    if (accelMode == AccelMode::ForceCuda) {
+        if (sharedCudaWarper().initStandalone()) return "\xE2\x97\x8F GPU (CUDA)";
+        return "\xE2\x97\x8B CPU (No CUDA)";
+    }
+    if (accelMode == AccelMode::ForceVulkan) {
+        if (sharedVulkanWarper().init()) return "\xE2\x97\x8F GPU (Vulkan)";
+        return "\xE2\x97\x8B CPU (No Vulkan)";
+    }
+    // Auto mode: honor live zero-copy CUDA/OpenGL if already active, else probe CUDA -> Vulkan -> CPU
+    // (never spins up Vulkan when CUDA is available, preserving multi-plugin GPU safety)
+    if (!lastBackend.empty() && lastBackend != "Passthrough") {
+        std::string fromLive = formatEngineIndicatorFromBackend(lastBackend);
+        if (!fromLive.empty()) return fromLive;
+    }
+    if (sharedCudaWarper().initStandalone()) return "\xE2\x97\x8F GPU (CUDA)";
+    if (sharedVulkanWarper().init())         return "\xE2\x97\x8F GPU (Vulkan)";
+    return "\xE2\x97\x8B CPU (Multi-Core)";
+}
+
 std::string formatStatusSummary(const SolvedTrajectory& solved, StabilizeMode mode, bool streaming) {
     const char* modeName = (mode == StabilizeMode::Perspective)        ? "Perspective"
                          : (mode == StabilizeMode::Similarity)         ? "Similarity"
                          : (mode == StabilizeMode::TranslationHorizon) ? "Trans+Horizon"
                                                                        : "Translation";
     std::ostringstream oss;
-    oss << (streaming ? "Streamed " : "Analyzed ")
-        << solved.totalFrames << "f | " << modeName
-        << " | Zoom +" << std::fixed << std::setprecision(1)
+    if (streaming) oss << "Stream ";
+    oss << solved.totalFrames << "f | " << modeName
+        << " | +" << std::fixed << std::setprecision(1)
         << std::max(0.0, (solved.maxAppliedZoom - 1.0) * 100.0) << "%"
-        << " | Track " << static_cast<int>(std::round(solved.avgInlierRatio * 100.0)) << "%";
+        << " | " << static_cast<int>(std::round(solved.avgInlierRatio * 100.0)) << "%";
     if (solved.segmentCount > 1) {
         oss << " | " << solved.segmentCount << " shots";
     }
     return oss.str();
 }
 
-// Run full optical flow analysis across [fStart, fEnd]
+// Run full optical flow analysis across [fStart, fEnd] using a 3-stage pipelined architecture:
+//  Stage 1 (Main Thread):  Host clipGetImage + fast parallel buildRawLumaProxy -> release immediately
+//  Stage 2 (Worker Pool):  Parallel CLAHE + prebuilt LK derivative pyramids + bucketed features
+//  Stage 3 (Tracker):      In-order bidirectional LK tracking (reusing pyramids) + anchor drift lock
 bool runFullAnalysis(OfxImageEffectHandle instance,
                      PluginInstanceData* inst,
                      OfxImageClipHandle srcClip,
@@ -430,9 +468,8 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
         progV1Open = (gProgressSuite->progressStart(instance, "LightFlow: Analyzing optical flow...") == kOfxStatOK);
     }
 
-    // Always show our built-in native progress window (Linux kdialog/zenity/yad or Windows Win32
-    // background UI thread) alongside the host progress suite, since hosts like Lightworks and
-    // Resolve often lock their main UI during instanceChanged without displaying a progress bar.
+    // Always show our built-in native progress window alongside the host progress suite, since hosts
+    // often lock their main UI during instanceChanged without displaying a progress bar.
     NativeProgressDialog nativeProgress;
     if (showProgress) {
         nativeProgress.start("LightFlow Stabilizer",
@@ -441,14 +478,12 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
 
     const auto tStart = std::chrono::steady_clock::now();
     TrajectoryBlob newBlob;
-    cv::Mat prevGray;
+    PreparedFrameProxy firstProxy;
     uint64_t anchorHash = 0;
     int decodedCount = 0;
-    int distinctFrames = 0;
-    uint64_t prevHash = 0;
     bool userCancelled = false;
 
-    // Fetch first valid frame
+    // Fetch first valid frame on main thread
     int firstValidFrame = fStart;
     for (int f = fStart; f <= fEnd; ++f) {
         OfxPropertySetHandle img = nullptr;
@@ -456,23 +491,22 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
             ImageView v = wrapOfxImage(img);
             if (v.valid) {
                 newBlob.aspectRatio = static_cast<double>(v.width) / static_cast<double>(std::max(1, v.height));
-                prevGray = MotionTracker::buildLumaProxy(v, cfg.proxyWidth);
-                anchorHash = MotionTracker::computeProxyHash(prevGray);
-                prevHash = anchorHash;
+                cv::Mat raw0 = MotionTracker::buildRawLumaProxy(v, cfg.proxyWidth);
+                gEffectSuite->clipReleaseImage(img);
+                firstProxy = MotionTracker::prepareFrameProxy(raw0, f, cfg, false, false);
+                anchorHash = firstProxy.hash;
                 firstValidFrame = f;
                 FrameStepMotion initStep;
                 initStep.frame = f;
                 newBlob.steps[f] = initStep;
                 decodedCount = 1;
-                distinctFrames = 1;
-                gEffectSuite->clipReleaseImage(img);
                 break;
             }
             gEffectSuite->clipReleaseImage(img);
         }
     }
 
-    if (decodedCount == 0) {
+    if (decodedCount == 0 || !firstProxy.valid) {
         nativeProgress.finish();
         if (progV2Open) gProgressSuite2->progressEnd(instance);
         if (progV1Open) gProgressSuite->progressEnd(instance);
@@ -481,117 +515,254 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
 
     const int span = std::max(1, fEnd - firstValidFrame);
 
-    // Periodic Keyframe Anchor Drift Elimination:
-    // Eliminates tiny cumulative sub-pixel optical-flow drift on long tripod/slow shots
-    // without changing the compact TrajectoryCodec storage format.
-    cv::Mat anchorGray = prevGray.clone();
-    std::vector<int> anchorWindowFrames;
-    double accumDx = 0.0, accumDy = 0.0, accumAng = 0.0, accumLogS = 0.0;
-    bool hasPrevStep = false;
-    FrameStepMotion prevStep{};
+    // 3-Stage Pipelined Multi-Threaded Analysis
+    struct RawFrameItem {
+        int seq{0};
+        int frame{0};
+        cv::Mat rawGray;
+    };
 
+    const unsigned int hwCores = std::max(2u, std::thread::hardware_concurrency());
+    const int numPrepWorkers = std::clamp(static_cast<int>(hwCores / 2u), 2, 4);
+    constexpr size_t kMaxRawQueueDepth = 16;
+
+    std::mutex rawMtx;
+    std::condition_variable rawCv;
+    std::deque<RawFrameItem> rawQueue;
+    bool decodeDone = false;
+
+    std::mutex readyMtx;
+    std::condition_variable readyCv;
+    std::map<int, PreparedFrameProxy> readyMap;
+    int activePrepWorkers = numPrepWorkers;
+
+    std::atomic<bool> stopPipeline{false};
+    int distinctFrames = 1;
+
+    // Stage 2: Parallel frame-prep workers (CLAHE + LK derivative pyramid + bucketed features)
+    std::vector<std::thread> prepWorkers;
+    prepWorkers.reserve(static_cast<size_t>(numPrepWorkers));
+    for (int wIdx = 0; wIdx < numPrepWorkers; ++wIdx) {
+        prepWorkers.emplace_back([&]() {
+            while (true) {
+                RawFrameItem item;
+                {
+                    std::unique_lock<std::mutex> lk(rawMtx);
+                    rawCv.wait(lk, [&]() {
+                        return stopPipeline.load(std::memory_order_relaxed) ||
+                               !rawQueue.empty() || decodeDone;
+                    });
+                    if (stopPipeline.load(std::memory_order_relaxed) ||
+                        (rawQueue.empty() && decodeDone)) {
+                        break;
+                    }
+                    item = std::move(rawQueue.front());
+                    rawQueue.pop_front();
+                }
+                rawCv.notify_one();
+
+                PreparedFrameProxy prepared = MotionTracker::prepareFrameProxy(
+                    item.rawGray, item.frame, cfg, false, /*runCellsSingleThreaded=*/true);
+
+                {
+                    std::lock_guard<std::mutex> lk(readyMtx);
+                    readyMap[item.seq] = std::move(prepared);
+                }
+                readyCv.notify_one();
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(readyMtx);
+                --activePrepWorkers;
+            }
+            readyCv.notify_all();
+        });
+    }
+
+    // Stage 3: Ordered tracker thread (reuses prebuilt pyramids & features, preserves exact
+    // temporal prevStep continuity & periodic keyframe anchor drift elimination!)
+    std::thread trackerThread([&]() {
+        PreparedFrameProxy prevProxy = firstProxy;
+        PreparedFrameProxy anchorProxy = firstProxy;
+        std::vector<int> anchorWindowFrames;
+        double accumDx = 0.0, accumDy = 0.0, accumAng = 0.0, accumLogS = 0.0;
+        bool hasPrevStep = false;
+        FrameStepMotion prevStep{};
+        uint64_t prevHash = firstProxy.hash;
+        int nextSeq = 1;
+
+        while (true) {
+            PreparedFrameProxy currProxy;
+            {
+                std::unique_lock<std::mutex> lk(readyMtx);
+                readyCv.wait(lk, [&]() {
+                    return stopPipeline.load(std::memory_order_relaxed) ||
+                           readyMap.find(nextSeq) != readyMap.end() ||
+                           (activePrepWorkers == 0 && readyMap.empty());
+                });
+                if (stopPipeline.load(std::memory_order_relaxed)) {
+                    break;
+                }
+                auto it = readyMap.find(nextSeq);
+                if (it == readyMap.end()) {
+                    if (activePrepWorkers == 0) break;
+                    continue;
+                }
+                currProxy = std::move(it->second);
+                readyMap.erase(it);
+            }
+            ++nextSeq;
+
+            if (!currProxy.valid) continue;
+            if (currProxy.hash != prevHash) {
+                ++distinctFrames;
+            }
+            prevHash = currProxy.hash;
+
+            const int f = currProxy.frame;
+            FrameStepMotion step = MotionTracker::estimateStepPrepared(
+                prevProxy, currProxy, f, cfg, hasPrevStep ? &prevStep : nullptr);
+            newBlob.steps[f] = step;
+            prevStep = step;
+            hasPrevStep = true;
+
+            if ((step.flags & FrameStepMotion::kFlagCut) != 0) {
+                anchorProxy = currProxy;
+                anchorWindowFrames.clear();
+                accumDx = accumDy = accumAng = accumLogS = 0.0;
+            } else {
+                anchorWindowFrames.push_back(f);
+                accumDx   += step.simDx;
+                accumDy   += step.simDy;
+                accumAng  += step.simAngle;
+                accumLogS += step.simLogScale;
+
+                const double dispFromAnchor = std::hypot(accumDx, accumDy);
+                if (dispFromAnchor > 0.10 || anchorWindowFrames.size() >= 48) {
+                    anchorProxy = currProxy;
+                    anchorWindowFrames.clear();
+                    accumDx = accumDy = accumAng = accumLogS = 0.0;
+                } else if (anchorWindowFrames.size() >= 24 && anchorProxy.valid) {
+                    FrameStepMotion direct = MotionTracker::estimateStepPrepared(
+                        anchorProxy, currProxy, f, cfg);
+                    if ((direct.flags & FrameStepMotion::kFlagCut) == 0 &&
+                        direct.inlierRatio >= 0.35f && direct.inlierCount >= 40) {
+                        const double ddx = direct.simDx - accumDx;
+                        const double ddy = direct.simDy - accumDy;
+                        const double dang = direct.simAngle - accumAng;
+                        const double dls = direct.simLogScale - accumLogS;
+                        if (std::hypot(ddx, ddy) < 0.045 && std::abs(dang) < 0.04 && std::abs(dls) < 0.025) {
+                            const double invN = 1.0 / static_cast<double>(anchorWindowFrames.size());
+                            for (int wf : anchorWindowFrames) {
+                                auto it = newBlob.steps.find(wf);
+                                if (it == newBlob.steps.end()) continue;
+                                it->second.simDx       += ddx * invN;
+                                it->second.simDy       += ddy * invN;
+                                it->second.simAngle    += dang * invN;
+                                it->second.simLogScale += dls * invN;
+                                it->second.transDx     += ddx * invN;
+                                it->second.transDy     += ddy * invN;
+                            }
+                        }
+                    }
+                    anchorProxy = currProxy;
+                    anchorWindowFrames.clear();
+                    accumDx = accumDy = accumAng = accumLogS = 0.0;
+                }
+            }
+
+            prevProxy = std::move(currProxy);
+        }
+    });
+
+    // Stage 1: Main thread fetches frames from host and pushes raw luma proxies.
+    // Throttle host progressSuite & nativeProgress updates to ~80ms (~12 Hz) so long clips
+    // (6000+ frames) don't stall on thousands of synchronous Qt/GTK event-loop repaints!
+    int nextPushSeq = 1;
+    auto lastUiUpdate = tStart - std::chrono::milliseconds(200);
     for (int f = firstValidFrame + 1; f <= fEnd; ++f) {
         const int doneFrames = f - firstValidFrame;
         const double frac = static_cast<double>(doneFrames) / static_cast<double>(span);
+        const auto nowTp = std::chrono::steady_clock::now();
+        const bool shouldUpdateUi =
+            (f == fEnd) ||
+            (doneFrames == 1) ||
+            (std::chrono::duration_cast<std::chrono::milliseconds>(nowTp - lastUiUpdate).count() >= 80);
 
-        if (progV2Open) {
-            if (gProgressSuite2->progressUpdate(instance, frac) != kOfxStatOK) {
-                userCancelled = true;
-                break;
-            }
-        } else if (progV1Open) {
-            if (gProgressSuite->progressUpdate(instance, frac) != kOfxStatOK) {
-                userCancelled = true;
-                break;
-            }
-        }
-        if (showProgress) {
-            const double elapsedSec = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - tStart).count();
-            std::ostringstream lbl;
-            lbl << "Analyzing optical flow: frame " << doneFrames << " / " << span
-                << " (" << static_cast<int>(std::round(frac * 100.0)) << "%)";
-            if (doneFrames >= 4 && elapsedSec > 0.2) {
-                double remSec = (elapsedSec / static_cast<double>(doneFrames)) * static_cast<double>(span - doneFrames);
-                if (remSec >= 1.0) {
-                    lbl << " " << static_cast<int>(std::ceil(remSec)) << "s left";
+        if (shouldUpdateUi) {
+            lastUiUpdate = nowTp;
+            if (progV2Open) {
+                if (gProgressSuite2->progressUpdate(instance, frac) != kOfxStatOK) {
+                    userCancelled = true;
+                    stopPipeline.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            } else if (progV1Open) {
+                if (gProgressSuite->progressUpdate(instance, frac) != kOfxStatOK) {
+                    userCancelled = true;
+                    stopPipeline.store(true, std::memory_order_relaxed);
+                    break;
                 }
             }
-            if (!nativeProgress.update(frac, lbl.str())) {
-                userCancelled = true;
-                break;
+            if (showProgress) {
+                const double elapsedSec = std::chrono::duration<double>(nowTp - tStart).count();
+                std::ostringstream lbl;
+                lbl << "Analyzing optical flow: frame " << doneFrames << " / " << span
+                    << " (" << static_cast<int>(std::round(frac * 100.0)) << "%)";
+                if (doneFrames >= 4 && elapsedSec > 0.2) {
+                    double remSec = (elapsedSec / static_cast<double>(doneFrames)) * static_cast<double>(span - doneFrames);
+                    if (remSec >= 1.0) {
+                        lbl << " " << static_cast<int>(std::ceil(remSec)) << "s left";
+                    }
+                }
+                if (!nativeProgress.update(frac, lbl.str())) {
+                    userCancelled = true;
+                    stopPipeline.store(true, std::memory_order_relaxed);
+                    break;
+                }
             }
         }
 
         OfxPropertySetHandle img = nullptr;
         if (gEffectSuite->clipGetImage(srcClip, static_cast<double>(f), nullptr, &img) == kOfxStatOK && img) {
             ImageView v = wrapOfxImage(img);
+            cv::Mat rawGray;
             if (v.valid) {
-                cv::Mat currGray = MotionTracker::buildLumaProxy(v, cfg.proxyWidth);
-                uint64_t currHash = MotionTracker::computeProxyHash(currGray);
-                if (currHash != prevHash) {
-                    ++distinctFrames;
-                }
-                prevHash = currHash;
-
-                FrameStepMotion step = MotionTracker::estimateStep(
-                    prevGray, currGray, f, cfg, hasPrevStep ? &prevStep : nullptr);
-                newBlob.steps[f] = step;
-                prevStep = step;
-                hasPrevStep = true;
-
-                if ((step.flags & FrameStepMotion::kFlagCut) != 0) {
-                    anchorGray = currGray.clone();
-                    anchorWindowFrames.clear();
-                    accumDx = accumDy = accumAng = accumLogS = 0.0;
-                } else {
-                    anchorWindowFrames.push_back(f);
-                    accumDx   += step.simDx;
-                    accumDy   += step.simDy;
-                    accumAng  += step.simAngle;
-                    accumLogS += step.simLogScale;
-
-                    const double dispFromAnchor = std::hypot(accumDx, accumDy);
-                    if (dispFromAnchor > 0.10 || anchorWindowFrames.size() >= 45) {
-                        anchorGray = currGray.clone();
-                        anchorWindowFrames.clear();
-                        accumDx = accumDy = accumAng = accumLogS = 0.0;
-                    } else if (anchorWindowFrames.size() >= 15 && !anchorGray.empty()) {
-                        FrameStepMotion direct = MotionTracker::estimateStep(anchorGray, currGray, f, cfg);
-                        if ((direct.flags & FrameStepMotion::kFlagCut) == 0 &&
-                            direct.inlierRatio >= 0.35f && direct.inlierCount >= 40) {
-                            const double ddx = direct.simDx - accumDx;
-                            const double ddy = direct.simDy - accumDy;
-                            const double dang = direct.simAngle - accumAng;
-                            const double dls = direct.simLogScale - accumLogS;
-                            // Only apply when residual is genuine sub-pixel drift (not an outlier jump)
-                            if (std::hypot(ddx, ddy) < 0.045 && std::abs(dang) < 0.04 && std::abs(dls) < 0.025) {
-                                const double invN = 1.0 / static_cast<double>(anchorWindowFrames.size());
-                                for (int wf : anchorWindowFrames) {
-                                    auto it = newBlob.steps.find(wf);
-                                    if (it == newBlob.steps.end()) continue;
-                                    it->second.simDx       += ddx * invN;
-                                    it->second.simDy       += ddy * invN;
-                                    it->second.simAngle    += dang * invN;
-                                    it->second.simLogScale += dls * invN;
-                                    it->second.transDx     += ddx * invN;
-                                    it->second.transDy     += ddy * invN;
-                                }
-                            }
-                        }
-                        anchorGray = currGray.clone();
-                        anchorWindowFrames.clear();
-                        accumDx = accumDy = accumAng = accumLogS = 0.0;
-                    }
-                }
-
-                prevGray = std::move(currGray);
-                ++decodedCount;
+                rawGray = MotionTracker::buildRawLumaProxy(v, cfg.proxyWidth);
             }
             gEffectSuite->clipReleaseImage(img);
+
+            if (!rawGray.empty()) {
+                ++decodedCount;
+                {
+                    std::unique_lock<std::mutex> lk(rawMtx);
+                    rawCv.wait(lk, [&]() {
+                        return stopPipeline.load(std::memory_order_relaxed) ||
+                               rawQueue.size() < kMaxRawQueueDepth;
+                    });
+                    if (stopPipeline.load(std::memory_order_relaxed)) break;
+                    rawQueue.push_back({nextPushSeq++, f, std::move(rawGray)});
+                }
+                rawCv.notify_one();
+            }
         }
     }
 
+    {
+        std::lock_guard<std::mutex> lk(rawMtx);
+        decodeDone = true;
+    }
+    rawCv.notify_all();
+    readyCv.notify_all();
+
+    for (auto& wt : prepWorkers) {
+        if (wt.joinable()) wt.join();
+    }
+    if (trackerThread.joinable()) {
+        trackerThread.join();
+    }
+
+    (void)distinctFrames;
     nativeProgress.finish();
     if (progV2Open) {
         gProgressSuite2->progressEnd(instance);
@@ -647,7 +818,7 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
 
 SolveSettings readSolveSettings(OfxParamSetHandle pSet, double time, double aspectRatio) {
     SolveSettings s;
-    s.mode          = static_cast<StabilizeMode>(std::clamp(getIntParam(pSet, kParamMode, time, 0), 0, 3));
+    s.mode          = static_cast<StabilizeMode>(std::clamp(getIntParam(pSet, kParamMode, time, 1), 0, 3));
     s.solver        = static_cast<PathSolverType>(std::clamp(getIntParam(pSet, kParamPathSolver, time, 0), 0, 1));
     s.zoomMode      = static_cast<ZoomMode>(std::clamp(getIntParam(pSet, kParamZoomMode, time, 0), 0, 2));
     s.cameraLock    = (getIntParam(pSet, kParamCameraLock, time, 0) != 0);
@@ -675,76 +846,12 @@ SolveCacheKey makeSolveKey(uint64_t trajVer, const SolveSettings& s) {
     return k;
 }
 
-// Resolve effective resampling quality from user selection + OpenFX 1.4 interactive/export state.
-// Choice 0 = Auto (Fast Bilinear during interactive editing/playback, Lanczos-4 on Export)
-// Choice 1 = Lanczos-4 (Always Highest Quality)
-// Choice 2 = Bicubic (Always Balanced)
-// Choice 3 = Bilinear (Always Fastest)
-ResampleQuality resolveEffectiveQuality(OfxImageEffectHandle instance,
-                                        PluginInstanceData* inst,
-                                        OfxPropertySetHandle inArgs,
-                                        OfxParamSetHandle pSet,
-                                        double time,
-                                        bool* outIsAutoPreview = nullptr) {
-    if (outIsAutoPreview) *outIsAutoPreview = false;
-    const int qChoice = std::clamp(getIntParam(pSet, kParamResampleQual, time, 0), 0, 3);
-    if (qChoice == 1) return ResampleQuality::Lanczos4;
-    if (qChoice == 2) return ResampleQuality::Bicubic;
-    if (qChoice == 3) return ResampleQuality::Bilinear;
-
-    // Auto mode (0): detect Interactive Preview vs Export / Final Render
-    int draftQuality = 0;
-    if (inArgs && gPropSuite->propGetInt(inArgs, kOfxImageEffectPropRenderQualityDraft, 0, &draftQuality) == kOfxStatOK &&
-        draftQuality != 0) {
-        if (outIsAutoPreview) *outIsAutoPreview = true;
-        return ResampleQuality::Bilinear;
-    }
-
-    int interactiveStatus = 0;
-    if (inArgs && gPropSuite->propGetInt(inArgs, kOfxImageEffectPropInteractiveRenderStatus, 0, &interactiveStatus) == kOfxStatOK &&
-        interactiveStatus != 0) {
-        if (outIsAutoPreview) *outIsAutoPreview = true;
-        return ResampleQuality::Bilinear;
-    }
-
-    double renderScale[2] = {1.0, 1.0};
-    if (inArgs && gPropSuite->propGetDoubleN(inArgs, kOfxImageEffectPropRenderScale, 2, renderScale) == kOfxStatOK) {
-        if (renderScale[0] < 0.99 || renderScale[1] < 0.99) {
-            if (outIsAutoPreview) *outIsAutoPreview = true;
-            return ResampleQuality::Bilinear;
-        }
-    }
-
-    bool inSeq = false;
-    bool seqInter = true;
-    if (inst) {
-        std::lock_guard<std::mutex> lk(inst->mtx);
-        inSeq = inst->inSequenceRender;
-        seqInter = inst->sequenceInteractive;
-    }
-    if (inSeq) {
-        if (!seqInter) {
-            // Non-interactive sequence render = Export -> ALWAYS highest quality Lanczos-4!
-            return ResampleQuality::Lanczos4;
-        }
-        if (outIsAutoPreview) *outIsAutoPreview = true;
-        return ResampleQuality::Bilinear;
-    }
-
-    // Check effect instance interactive flag (hosts mark export clones with IsInteractive = 0)
-    OfxPropertySetHandle effProps = nullptr;
-    if (instance && gEffectSuite->getPropertySet(instance, &effProps) == kOfxStatOK && effProps) {
-        int instInter = 0;
-        if (gPropSuite->propGetInt(effProps, kOfxPropIsInteractive, 0, &instInter) == kOfxStatOK) {
-            if (instInter != 0) {
-                if (outIsAutoPreview) *outIsAutoPreview = true;
-                return ResampleQuality::Bilinear;
-            }
-            return ResampleQuality::Lanczos4;
-        }
-    }
-
-    // Safe default if host does not report any interactive/export state: full Lanczos-4 quality!
+// Resolve resampling filter directly from user selection:
+// Choice 0 = Lanczos-4 (Default), Choice 1 = Bicubic, Choice 2 = Bilinear
+ResampleQuality resolveEffectiveQuality(OfxParamSetHandle pSet, double time) {
+    const int qChoice = std::clamp(getIntParam(pSet, kParamResampleQual, time, 0), 0, 2);
+    if (qChoice == 1) return ResampleQuality::Bicubic;
+    if (qChoice == 2) return ResampleQuality::Bilinear;
     return ResampleQuality::Lanczos4;
 }
 
@@ -881,12 +988,12 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Mode");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Perspective (8-DOF), Similarity (4-DOF), Translation (X/Y), or Translation + Horizon (Rigid X/Y + Roll Lock, no zoom/perspective wobble)");
+        "Perspective (8-DOF), Similarity (4-DOF, default), Translation (X/Y), or Translation + Horizon (Rigid X/Y + Roll Lock)");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Perspective");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Similarity");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Translation");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Translation + Horizon");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 1); // Similarity default
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     defineBool(kParamCameraLock, "Camera Lock",
@@ -896,9 +1003,9 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Zoom");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Auto Fixed keeps constant minimal zoom across clip; Auto Dynamic relaxes to 1.0x during calm sections");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (Fixed Clip)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Auto (Dynamic)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Off (Manual Only)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto Fixed");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Auto Dynamic");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Off");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
@@ -918,33 +1025,43 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamPathSolver, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Path Solver");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Cinematic L1 produces tripod holds and linear dolly pans; Zero-Phase Gaussian gives classic low-pass smoothing");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Cinematic L1 (Optimal Path)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Zero-Phase Gaussian");
+        "Cinematic L1 produces tripod holds and linear dolly pans; Gaussian gives classic zero-phase low-pass smoothing");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Cinematic L1");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Gaussian");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamResampleQual, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Resampling Quality");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Resampling");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Auto uses ultra-fast Bilinear during timeline playback/editing and automatically switches to full Lanczos-4 on Export");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (Fast Preview / Lanczos-4 Export)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Lanczos-4 (Always Highest Quality)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Bicubic (Always Balanced)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Bilinear (Always Fastest)");
+        "Pixel resampling filter: Lanczos-4 (sharpest, default), Bicubic (balanced), or Bilinear (fastest on CPU)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Lanczos-4");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Bicubic");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Bilinear");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamAccelMode, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "GPU / Acceleration");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Acceleration");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Auto uses CUDA/OpenGL/Vulkan GPU (NVIDIA, AMD, Intel) with fast multi-core CPU fallback");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto (CUDA / OpenGL / Vulkan)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA GPU (NVIDIA)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Vulkan GPU (NVIDIA / AMD / Intel)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU (Fast Multi-Core)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Vulkan");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamEngineStatus, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Engine");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Active compute backend currently accelerating frame warping (GPU CUDA / OpenGL / Vulkan or CPU)");
+    gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "Auto (Ready)");
+    gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
+    gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropPersistant, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
 
     defineDouble(kParamManualZoom, "Manual Zoom",
                  "Optional additional zoom percentage on top of Auto-Zoom",
@@ -955,35 +1072,39 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
                  0.0, 0.0, 1.0, 0.0, 1.0, false);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamEdgeFill, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Edge Fill (Zoom Off)");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Edge Fill");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "How out-of-frame borders are filled when Auto-Zoom is turned Off");
+        "How out-of-frame borders are filled when Zoom is Off");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Black");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Mirror (Reflect)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Mirror");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Replicate");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamTrackQuality, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Tracking Accuracy");
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Tracking");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Analysis proxy resolution (only affects optical flow tracking, output is always full original resolution)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Standard (960px)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "High (1280px)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Fast (640px)");
+        "Analysis proxy resolution: Standard (960px), High (1280px), or Fast (640px). Output is always full resolution");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Standard");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "High");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Fast");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-
-    defineDouble(kParamCenterMask, "Center Mask",
-                 "Exclude central fraction of frame from tracking (helpful for large moving foreground subjects)",
-                 0.0, 0.0, 0.7, 0.0, 0.7, false);
 
     defineDouble(kParamSplitWipe, "Split Wipe",
                  "Drag left to compare Stabilized (left) vs Original (right)",
                  1.0, 0.0, 1.0, 0.0, 1.0, true);
 
-    defineBool(kParamShowOverlay, "Show Diagnostics Overlay",
-               "Display safe crop guide, crosshair, and zoom/tracking readout", 0);
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamOverlayMode, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Overlay");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Visual helper overlays (Off for clean output, Motion Guide for live corner badge, Diagnostics HUD for safe crop & readout)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Off");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Motion Guide");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Diagnostics HUD");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Both");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
     // 4. Hidden persistent parameters (ensures Lightworks project save & Export clones preserve analysis!)
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamMotionData, &p);
@@ -1041,7 +1162,9 @@ OfxStatus actionSyncPrivateData(OfxImageEffectHandle instance) {
 
     std::string payloadToSave;
     std::string statusToSave;
-    bool shouldWrite = false;
+    std::string engineToSave;
+    bool shouldWriteMotion = false;
+    bool shouldWriteEngine = false;
     {
         std::lock_guard<std::mutex> lk(inst->mtx);
         if (inst->dirtyMotionParam && inst->hasMotion && !inst->blob.steps.empty()) {
@@ -1049,15 +1172,25 @@ OfxStatus actionSyncPrivateData(OfxImageEffectHandle instance) {
             inst->lastDecodedPayload = payloadToSave;
             statusToSave = inst->statusText;
             inst->dirtyMotionParam = false;
-            shouldWrite = true;
+            shouldWriteMotion = true;
+        }
+        if (inst->dirtyEngineParam && !inst->engineText.empty()) {
+            engineToSave = inst->engineText;
+            inst->dirtyEngineParam = false;
+            shouldWriteEngine = true;
         }
     }
 
-    if (shouldWrite) {
+    if (shouldWriteMotion || shouldWriteEngine) {
         OfxParamSetHandle pSet = nullptr;
         if (gEffectSuite->getParamSet(instance, &pSet) == kOfxStatOK && pSet) {
-            setStringParamSafe(pSet, kParamMotionData, payloadToSave);
-            setStringParamSafe(pSet, kParamStatus, statusToSave);
+            if (shouldWriteMotion) {
+                setStringParamSafe(pSet, kParamMotionData, payloadToSave);
+                setStringParamSafe(pSet, kParamStatus, statusToSave);
+            }
+            if (shouldWriteEngine) {
+                setStringParamSafe(pSet, kParamEngineStatus, engineToSave);
+            }
         }
     }
     return kOfxStatOK;
@@ -1124,7 +1257,22 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
 
         AnalysisConfig cfg;
         cfg.proxyWidth = proxyWidthFromChoice(getIntParam(pSet, kParamTrackQuality, curTime, 0));
-        cfg.centerMask = getDoubleParam(pSet, kParamCenterMask, curTime, 0.0);
+        cfg.centerMask = 0.0;
+
+        const AccelMode curAccel = static_cast<AccelMode>(
+            std::clamp(getIntParam(pSet, kParamAccelMode, curTime, 0), 0, 3));
+        std::string curLiveBackend;
+        {
+            std::lock_guard<std::mutex> lk(inst->mtx);
+            curLiveBackend = inst->lastBackend;
+        }
+        const std::string engStr = resolveEngineIndicator(curAccel, curLiveBackend);
+        {
+            std::lock_guard<std::mutex> lk(inst->mtx);
+            inst->engineText = engStr;
+            inst->dirtyEngineParam = false;
+        }
+        setStringParamSafe(pSet, kParamEngineStatus, engStr);
 
         int f0 = 0, f1 = 0;
         queryClipFrameRange(srcClip, curTime, f0, f1);
@@ -1201,6 +1349,19 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         setStringParamSafe(pSet, kParamMotionData, "");
         setStringParamSafe(pSet, kParamStatus, "Not analyzed - Click Stabilize");
         bumpRevisionParam(pSet);
+        return kOfxStatOK;
+    }
+
+    if (std::strcmp(paramName, kParamAccelMode) == 0) {
+        const AccelMode curAccel = static_cast<AccelMode>(
+            std::clamp(getIntParam(pSet, kParamAccelMode, curTime, 0), 0, 3));
+        const std::string engStr = resolveEngineIndicator(curAccel);
+        {
+            std::lock_guard<std::mutex> lk(inst->mtx);
+            inst->engineText = engStr;
+            inst->dirtyEngineParam = false;
+        }
+        setStringParamSafe(pSet, kParamEngineStatus, engStr);
         return kOfxStatOK;
     }
 
@@ -1303,7 +1464,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     if (doDeferredAnalysis) {
         AnalysisConfig cfg;
         cfg.proxyWidth = proxyWidthFromChoice(getIntParam(pSet, kParamTrackQuality, time, 0));
-        cfg.centerMask = getDoubleParam(pSet, kParamCenterMask, time, 0.0);
+        cfg.centerMask = 0.0;
 
         int f0 = 0, f1 = 0;
         queryClipFrameRange(srcClip, time, f0, f1);
@@ -1332,6 +1493,8 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     gPropSuite->propGetInt(inArgs, kOfxImageEffectPropOpenGLEnabled, 0, &openGLEnabled);
     const AccelMode accelMode = static_cast<AccelMode>(
         std::clamp(getIntParam(pSet, kParamAccelMode, time, 0), 0, 3));
+    const OverlayMode overlayMode = static_cast<OverlayMode>(
+        std::clamp(getIntParam(pSet, kParamOverlayMode, time, 0), 0, 3));
 
     // Helper to resolve current frame transform cleanly (shared across CUDA / OpenGL / CPU paths)
     auto resolveFrame = [&](const SolveSettings& ss, SolvedFrame& outSolved, std::string& outHud) -> bool {
@@ -1365,7 +1528,10 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     };
 
     // Tier 1A: Zero-Copy OpenFX CUDA Render (host hands VRAM pointers + optional cudaStream_t)
-    if (cudaEnabled != 0 && accelMode != AccelMode::ForceCpu && accelMode != AccelMode::ForceVulkan) {
+    // When visual overlays are active, route through the host-buffered CUDA/Vulkan/CPU path so
+    // Motion Guide & Diagnostics HUD composite cleanly on every host.
+    if (cudaEnabled != 0 && overlayMode == OverlayMode::Off &&
+        accelMode != AccelMode::ForceCpu && accelMode != AccelMode::ForceVulkan) {
         bool canUseCuda = false;
         {
             std::lock_guard<std::mutex> lk(inst->mtx);
@@ -1405,8 +1571,9 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                         const double aspect = static_cast<double>(dstW) / static_cast<double>(std::max(1, dstH));
                         SolveSettings ss = readSolveSettings(pSet, time, aspect);
                         WarpRenderOptions warpOpts;
-                        warpOpts.quality   = resolveEffectiveQuality(instance, inst, inArgs, pSet, time);
-                        warpOpts.accelMode = accelMode;
+                        warpOpts.quality     = resolveEffectiveQuality(pSet, time);
+                        warpOpts.accelMode   = accelMode;
+                        warpOpts.overlayMode = overlayMode;
                         warpOpts.edgeFill  = (ss.zoomMode != ZoomMode::Off)
                                                  ? EdgeFillMode::Replicate
                                                  : static_cast<EdgeFillMode>(std::clamp(getIntParam(pSet, kParamEdgeFill, time, 0), 0, 2));
@@ -1432,6 +1599,11 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                         if (cuOk) {
                             std::lock_guard<std::mutex> lk(inst->mtx);
                             inst->lastBackend = "CUDA Zero-Copy (" + sharedCudaWarper().deviceName() + ")";
+                            const std::string eng = "\xE2\x97\x8F GPU (CUDA)";
+                            if (inst->engineText != eng) {
+                                inst->engineText = eng;
+                                inst->dirtyEngineParam = true;
+                            }
                             return kOfxStatOK;
                         }
                         return kOfxStatGPURenderFailed;
@@ -1445,7 +1617,8 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     }
 
     // Tier 1B: Zero-Copy OpenFX OpenGL Render (NVIDIA, AMD Mesa, Intel Mesa)
-    if (openGLEnabled != 0 && gOpenGLSuite != nullptr && accelMode != AccelMode::ForceCpu) {
+    if (openGLEnabled != 0 && overlayMode == OverlayMode::Off &&
+        gOpenGLSuite != nullptr && accelMode != AccelMode::ForceCpu) {
         bool canUseGL = false;
         {
             std::lock_guard<std::mutex> lk(inst->mtx);
@@ -1475,13 +1648,13 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
                     SolveSettings ss = readSolveSettings(pSet, time, aspect);
                     WarpRenderOptions warpOpts;
-                    warpOpts.quality     = resolveEffectiveQuality(instance, inst, inArgs, pSet, time);
+                    warpOpts.quality     = resolveEffectiveQuality(pSet, time);
                     warpOpts.accelMode   = accelMode;
                     warpOpts.edgeFill    = (ss.zoomMode != ZoomMode::Off)
                                                ? EdgeFillMode::Replicate
                                                : static_cast<EdgeFillMode>(std::clamp(getIntParam(pSet, kParamEdgeFill, time, 0), 0, 2));
                     warpOpts.splitWipe   = std::clamp(getDoubleParam(pSet, kParamSplitWipe, time, 1.0), 0.0, 1.0);
-                    warpOpts.showOverlay = (getIntParam(pSet, kParamShowOverlay, time, 0) != 0);
+                    warpOpts.overlayMode = overlayMode;
 
                     SolvedFrame solvedFrame;
                     std::string hudStr;
@@ -1499,6 +1672,11 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                     if (glOk) {
                         std::lock_guard<std::mutex> lk(inst->mtx);
                         inst->lastBackend = "OpenGL GPU (" + inst->glWarper.rendererName() + ")";
+                        const std::string eng = "\xE2\x97\x8F GPU (OpenGL)";
+                        if (inst->engineText != eng) {
+                            inst->engineText = eng;
+                            inst->dirtyEngineParam = true;
+                        }
                         return kOfxStatOK;
                     }
                     return kOfxStatGLRenderFailed;
@@ -1595,7 +1773,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
         if (isStreaming) {
             AnalysisConfig cfg;
             cfg.proxyWidth = proxyWidthFromChoice(getIntParam(pSet, kParamTrackQuality, time, 0));
-            cfg.centerMask = getDoubleParam(pSet, kParamCenterMask, time, 0.0);
+            cfg.centerMask = 0.0;
 
             cv::Mat currGray = MotionTracker::buildLumaProxy(srcView, cfg.proxyWidth);
             uint64_t currHash = MotionTracker::computeProxyHash(currGray);
@@ -1628,9 +1806,8 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
     // 6. Read rendering parameters
     SolveSettings ss = readSolveSettings(pSet, time, aspect);
-    bool isAutoPreview = false;
     WarpRenderOptions warpOpts;
-    warpOpts.quality     = resolveEffectiveQuality(instance, inst, inArgs, pSet, time, &isAutoPreview);
+    warpOpts.quality     = resolveEffectiveQuality(pSet, time);
     warpOpts.accelMode   = accelMode;
     // When Auto-Zoom guarantees full-frame containment, use Replicate for the outer Lanczos-4 filter taps
     // so black border zeros never bleed into the outermost 1-2 edge pixels.
@@ -1638,7 +1815,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                                ? EdgeFillMode::Replicate
                                : static_cast<EdgeFillMode>(std::clamp(getIntParam(pSet, kParamEdgeFill, time, 0), 0, 2));
     warpOpts.splitWipe   = std::clamp(getDoubleParam(pSet, kParamSplitWipe, time, 1.0), 0.0, 1.0);
-    warpOpts.showOverlay = (getIntParam(pSet, kParamShowOverlay, time, 0) != 0);
+    warpOpts.overlayMode = overlayMode;
 
     // 7. If not analyzed yet: fast bit-exact passthrough (plus optional manual zoom if user explicitly set one)
     bool hasMotion = false;
@@ -1691,14 +1868,16 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
             FrameWarper::renderFrame(srcView, dstView, solvedFrame, warpOpts);
         } else {
             FrameWarper::copyExact(srcView, dstView);
-            if (warpOpts.showOverlay) {
+            if (warpOpts.overlayMode != OverlayMode::Off) {
                 warpOpts.hudText = "Not analyzed - Click Stabilize";
                 FrameWarper::renderFrame(srcView, dstView, solvedFrame, warpOpts);
             }
         }
     } else {
         std::string backendUsed;
-        if (warpOpts.showOverlay) {
+        const bool needHudText = (warpOpts.overlayMode == OverlayMode::DiagnosticsHud ||
+                                  warpOpts.overlayMode == OverlayMode::Both);
+        if (needHudText) {
             std::string prevBackend;
             {
                 std::lock_guard<std::mutex> lk(inst->mtx);
@@ -1711,11 +1890,6 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
             if (!prevBackend.empty()) {
                 oss << " | " << prevBackend;
             }
-            if (isAutoPreview) {
-                oss << " [Preview]";
-            } else if (getIntParam(pSet, kParamResampleQual, time, 0) == 0) {
-                oss << " [Export HQ]";
-            }
             if (solvedFrame.dampingAlpha < 0.99) {
                 oss << " [CropClamp " << static_cast<int>(std::round(solvedFrame.dampingAlpha * 100.0)) << "%]";
             }
@@ -1725,6 +1899,11 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
         if (!backendUsed.empty()) {
             std::lock_guard<std::mutex> lk(inst->mtx);
             inst->lastBackend = backendUsed;
+            std::string eng = formatEngineIndicatorFromBackend(backendUsed);
+            if (!eng.empty() && inst->engineText != eng) {
+                inst->engineText = eng;
+                inst->dirtyEngineParam = true;
+            }
         }
     }
 
@@ -1733,24 +1912,11 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     return kOfxStatOK;
 }
 
-OfxStatus actionBeginSequenceRender(OfxImageEffectHandle instance, OfxPropertySetHandle inArgs) {
-    PluginInstanceData* inst = getInstanceData(instance);
-    if (!inst) return kOfxStatReplyDefault;
-    int interactive = 1;
-    if (inArgs) {
-        gPropSuite->propGetInt(inArgs, kOfxPropIsInteractive, 0, &interactive);
-    }
-    std::lock_guard<std::mutex> lk(inst->mtx);
-    inst->inSequenceRender = true;
-    inst->sequenceInteractive = (interactive != 0);
+OfxStatus actionBeginSequenceRender(OfxImageEffectHandle /*instance*/, OfxPropertySetHandle /*inArgs*/) {
     return kOfxStatOK;
 }
 
-OfxStatus actionEndSequenceRender(OfxImageEffectHandle instance, OfxPropertySetHandle /*inArgs*/) {
-    PluginInstanceData* inst = getInstanceData(instance);
-    if (!inst) return kOfxStatReplyDefault;
-    std::lock_guard<std::mutex> lk(inst->mtx);
-    inst->inSequenceRender = false;
+OfxStatus actionEndSequenceRender(OfxImageEffectHandle /*instance*/, OfxPropertySetHandle /*inArgs*/) {
     return kOfxStatOK;
 }
 

@@ -70,7 +70,7 @@ struct AnalysisConfig {
     double centerMask{0.0};   // 0.0..0.7 optional center exclusion fraction
     int gridCols{8};
     int gridRows{6};
-    int maxFeaturesPerCell{18};
+    int maxFeaturesPerCell{12};
 };
 
 // Lightweight view over an OFX RGBA image buffer (8u, 16u, or 32f)
@@ -83,14 +83,47 @@ struct ImageView {
     bool valid{false};
 };
 
+// Precomputed per-frame optical-flow payload built ONCE per frame so forward LK,
+// backward LK, next-frame tracking, and keyframe anchor checks reuse the exact same
+// image pyramid, Scharr derivatives, Shi-Tomasi features, and 32x18 MAD thumbnail.
+struct PreparedFrameProxy {
+    int frame{0};
+    cv::Mat gray;                       // CLAHE-enhanced 8-bit luma proxy
+    std::vector<cv::Mat> pyr;           // 5-level LK pyramid with precomputed derivatives
+    std::vector<cv::Point2f> features;  // Bucketed Shi-Tomasi features (full-frame coverage)
+    cv::Mat thumb32x18;                 // 32x18 thumbnail for instant scene-cut MAD
+    uint64_t hash{0};
+    bool valid{false};
+};
+
 class MotionTracker {
 public:
+    // Fast single-pass parallel downsample of 8u/16u/32f RGBA -> raw 8-bit canonical top-down luma
+    // (without CLAHE, so the host decode thread can release clipGetImage immediately and offload
+    // CLAHE + pyramid + feature detection to parallel worker threads).
+    static cv::Mat buildRawLumaProxy(const ImageView& view, int targetWidth);
+
     // Convert any 8u/16u/32f RGBA frame into a CLAHE-enhanced 8-bit luma proxy
     // suitable for accurate optical flow across Rec.709, Log, and HDR footage.
     static cv::Mat buildLumaProxy(const ImageView& view, int targetWidth);
 
+    // Prepare CLAHE + LK derivative pyramid + bucketed features + MAD thumbnail + hash ONCE per frame.
+    // Set `alreadyEnhanced = true` if `lumaGray` already has CLAHE applied.
+    static PreparedFrameProxy prepareFrameProxy(const cv::Mat& lumaGray,
+                                                int frameIndex,
+                                                const AnalysisConfig& cfg,
+                                                bool alreadyEnhanced = false,
+                                                bool runCellsSingleThreaded = false);
+
     // Fast 64-bit spatial content hash on a grayscale proxy (detects duplicate/static frames)
     static uint64_t computeProxyHash(const cv::Mat& gray);
+
+    // High-speed motion estimation using prebuilt frame pyramids & features (zero redundant pyramid builds).
+    static FrameStepMotion estimateStepPrepared(const PreparedFrameProxy& prev,
+                                                const PreparedFrameProxy& curr,
+                                                int frameIndex,
+                                                const AnalysisConfig& cfg,
+                                                const FrameStepMotion* prevStep = nullptr);
 
     // Estimate step motion mapping prevGray -> currGray in centered normalized coords.
     // Optional `prevStep` provides temporal continuity to prevent foreground-vs-background
