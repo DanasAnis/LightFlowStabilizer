@@ -8,12 +8,12 @@ on:
       runner:
         description: 'macOS runner pool'
         required: false
-        default: 'macos-latest'
+        default: 'macos-15-intel'
         type: choice
         options:
-          - macos-latest
-          - macos-15
           - macos-15-intel
+          - macos-15
+          - macos-latest
 
 concurrency:
   group: macos-ofx-${{ github.ref }}
@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   build-macos-universal:
-    runs-on: ${{ inputs.runner || 'macos-latest' }}
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     env:
       OPENCV_VER: "4.10.0"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
