@@ -438,11 +438,58 @@ void compositeOverlayPatch(const ImageView& dst, const cv::Mat& patchRgba, int t
     }
 }
 
+// Evaluate a smooth Catmull-Rom curve through control points into screen-space integer vertices
+template <typename MapFn>
+std::vector<cv::Point> sampleSmoothCurve(const std::vector<std::pair<double, double>>& ctrl,
+                                         bool closed,
+                                         int stepsPerSeg,
+                                         double scale,
+                                         MapFn&& mapPt) {
+    std::vector<cv::Point> out;
+    const int n = static_cast<int>(ctrl.size());
+    if (n < 2) return out;
+    const int segs = closed ? n : (n - 1);
+    out.reserve(static_cast<size_t>(segs * stepsPerSeg + 1));
+
+    auto getP = [&](int idx) -> std::pair<double, double> {
+        if (closed) {
+            int k = ((idx % n) + n) % n;
+            return ctrl[static_cast<size_t>(k)];
+        }
+        return ctrl[static_cast<size_t>(std::clamp(idx, 0, n - 1))];
+    };
+
+    for (int i = 0; i < segs; ++i) {
+        const auto p0 = getP(i - 1);
+        const auto p1 = getP(i);
+        const auto p2 = getP(i + 1);
+        const auto p3 = getP(i + 2);
+        for (int s = 0; s < stepsPerSeg; ++s) {
+            const double t = static_cast<double>(s) / static_cast<double>(stepsPerSeg);
+            const double t2 = t * t;
+            const double t3 = t2 * t;
+            const double x = 0.5 * ((2.0 * p1.first) +
+                                    (-p0.first + p2.first) * t +
+                                    (2.0 * p0.first - 5.0 * p1.first + 4.0 * p2.first - p3.first) * t2 +
+                                    (-p0.first + 3.0 * p1.first - 3.0 * p2.first + p3.first) * t3);
+            const double y = 0.5 * ((2.0 * p1.second) +
+                                    (-p0.second + p2.second) * t +
+                                    (2.0 * p0.second - 5.0 * p1.second + 4.0 * p2.second - p3.second) * t2 +
+                                    (-p0.second + 3.0 * p1.second - 3.0 * p2.second + p3.second) * t3);
+            out.push_back(mapPt(x * scale, y * scale));
+        }
+    }
+    if (!closed) {
+        out.push_back(mapPt(ctrl.back().first * scale, ctrl.back().second * scale));
+    }
+    return out;
+}
+
 // Draw top-left Motion Guide badge: semi-transparent dark rounded card containing a static home
-// reference frame and a live-warped minimalist shark emblem + miniature frame driven by the exact
+// reference frame and a live-warped shark emblem + miniature frame driven by the exact
 // stabilizer transform, making pan/tilt/roll/zoom/perspective corrections visually intuitive.
 // Returns the bottom Y screen coordinate (top-down) of the badge so stacked HUD banners never overlap.
-int drawMotionGuide(const ImageView& dst, const SolvedFrame& solved) {
+int drawMotionGuide(const ImageView& dst, const SolvedFrame& solved, bool cartoonStyle) {
     const int w = dst.width;
     const int h = dst.height;
     const int bx = std::max(14, w / 48);
@@ -566,45 +613,219 @@ int drawMotionGuide(const ImageView& dst, const SolvedFrame& solved) {
     };
     cv::polylines(patch, liveFrame, true, accentCol, medLine, cv::LINE_AA);
 
-    // 4. Live warped minimalist geometric shark silhouette (gentle Lightworks red homage)
-    static const std::array<std::pair<double, double>, 20> kSharkPoly = {{
-        { 0.72, -0.02}, // snout tip
-        { 0.54, -0.13}, // forehead
-        { 0.30, -0.18}, // upper back
-        { 0.12, -0.20}, // dorsal front base
-        {-0.08, -0.44}, // dorsal fin peak
-        {-0.10, -0.19}, // dorsal rear notch
-        {-0.34, -0.13}, // rear back
-        {-0.52, -0.06}, // tail peduncle top
-        {-0.74, -0.32}, // upper tail fin tip
-        {-0.63, -0.02}, // tail fork
-        {-0.69,  0.24}, // lower tail fin tip
-        {-0.50,  0.08}, // tail peduncle bottom
-        {-0.27,  0.12}, // rear belly
-        {-0.21,  0.20}, // pelvic fin tip
-        {-0.13,  0.13}, // mid belly
-        { 0.02,  0.15}, // pectoral rear base
-        {-0.07,  0.33}, // pectoral fin tip
-        { 0.19,  0.15}, // pectoral front base
-        { 0.46,  0.11}, // lower jaw
-        { 0.62,  0.04}  // mouth curve
-    }};
+    // 4. Live warped shark emblem (Playful Cartoon Red Shark or Minimal Coral-Red Silhouette)
+    const double sharkScale = std::min(0.88, normHalfH / 0.46);
+    if (cartoonStyle) {
+        // Original playful cartoon red shark facing left in an energetic upward-curved swim pose:
+        // glossy cherry-red body, subtle top highlight, darker rear shading, swept pectoral fin,
+        // cheerful smiling toothy mouth, expressive glossy eye with highlight dot, and curved gills.
+        const cv::Scalar inkCol(20, 12, 16, 248);
+        const cv::Scalar bodyRed(230, 38, 38, 242);
+        const cv::Scalar shadeRed(178, 24, 28, 238);
+        const cv::Scalar hiCoral(255, 118, 108, 175);
+        const cv::Scalar mouthDark(28, 10, 14, 248);
+        const cv::Scalar toothWhite(248, 250, 255, 248);
+        const int inkW = std::max(1, static_cast<int>(std::round(static_cast<double>(badgeH) / 72.0)));
 
-    const double sharkScale = std::min(0.86, normHalfH / 0.46);
-    std::vector<cv::Point> sharkPts;
-    sharkPts.reserve(kSharkPoly.size());
-    for (const auto& pt : kSharkPoly) {
-        sharkPts.push_back(mapPt(pt.first * sharkScale, pt.second * sharkScale));
+        // Helper: fill + ink-outline a closed polygon
+        auto drawPoly = [&](const std::vector<cv::Point>& pts, const cv::Scalar& fill, bool outline) {
+            if (pts.size() < 3) return;
+            const cv::Point* arr = pts.data();
+            int n = static_cast<int>(pts.size());
+            cv::fillPoly(patch, &arr, &n, 1, fill, cv::LINE_AA);
+            if (outline) {
+                cv::polylines(patch, pts, true, inkCol, inkW, cv::LINE_AA);
+            }
+        };
+
+        // Main body + dorsal + small 2nd dorsal + forked tail (facing left, +x right, +y down)
+        const std::vector<std::pair<double, double>> bodyPts = {
+            {-0.76,  0.04}, // nose tip (snout)
+            {-0.56, -0.10}, // forehead slope
+            {-0.26, -0.18}, // dorsal leading base
+            {-0.06, -0.34}, // dorsal leading curve
+            { 0.06, -0.45}, // tall swept dorsal tip
+            { 0.04, -0.25}, // dorsal trailing curve
+            { 0.08, -0.16}, // mid-back dip
+            { 0.24, -0.14}, // 2nd small dorsal front
+            { 0.34, -0.24}, // 2nd small dorsal tip
+            { 0.35, -0.12}, // rear back dip
+            { 0.49, -0.11}, // tail peduncle top
+            { 0.65, -0.29}, // upper tail leading curve
+            { 0.78, -0.42}, // upper tail fluke tip
+            { 0.69, -0.16}, // upper tail trailing curve
+            { 0.64, -0.02}, // tail fork notch
+            { 0.72,  0.14}, // lower tail fluke tip
+            { 0.56,  0.09}, // lower tail base
+            { 0.44,  0.07}, // tail peduncle bottom
+            { 0.25,  0.16}, // rear belly
+            { 0.00,  0.27}, // mid belly
+            {-0.24,  0.37}, // plump lower chin
+            {-0.46,  0.37}, // rounded chin front
+            {-0.55,  0.29}, // lower lip corner
+            {-0.64,  0.18}  // snout underside
+        };
+        auto bodyCurve = sampleSmoothCurve(bodyPts, true, 4, sharkScale, mapPt);
+        drawPoly(bodyCurve, bodyRed, false);
+
+        // Subtle deeper crimson shading across the rear tail & back third for 2.5D volume
+        const std::vector<std::pair<double, double>> tailShadePts = {
+            { 0.24, -0.13},
+            { 0.34, -0.22},
+            { 0.35, -0.11},
+            { 0.49, -0.10},
+            { 0.76, -0.39},
+            { 0.63, -0.02},
+            { 0.70,  0.12},
+            { 0.44,  0.06},
+            { 0.24,  0.15},
+            { 0.14,  0.02}
+        };
+        auto shadeCurve = sampleSmoothCurve(tailShadePts, true, 3, sharkScale, mapPt);
+        drawPoly(shadeCurve, shadeRed, false);
+
+        // Soft glossy highlight ribbon along snout top and dorsal leading edge
+        const std::vector<std::pair<double, double>> snoutHiPts = {
+            {-0.71,  0.03},
+            {-0.52, -0.08},
+            {-0.26, -0.14},
+            {-0.06, -0.27},
+            { 0.03, -0.40},
+            {-0.08, -0.17},
+            {-0.28, -0.08},
+            {-0.54,  0.02}
+        };
+        auto hiCurve = sampleSmoothCurve(snoutHiPts, true, 3, sharkScale, mapPt);
+        // Alpha-blend highlight gently onto patch so it feels glossy rather than flat
+        {
+            cv::Mat hiLayer(badgeH, badgeW, CV_8UC4, cv::Scalar(0, 0, 0, 0));
+            const cv::Point* arr = hiCurve.data();
+            int n = static_cast<int>(hiCurve.size());
+            cv::fillPoly(hiLayer, &arr, &n, 1, hiCoral, cv::LINE_AA);
+            for (int y = 0; y < stageH; ++y) {
+                uint8_t* dstR = patch.ptr<uint8_t>(y);
+                const uint8_t* hiR = hiLayer.ptr<uint8_t>(y);
+                for (int x = 0; x < badgeW; ++x) {
+                    const uint8_t ha = hiR[x * 4 + 3];
+                    if (ha == 0 || dstR[x * 4 + 3] < 200) continue;
+                    const float a = (static_cast<float>(ha) / 255.0f) * 0.45f;
+                    dstR[x * 4 + 0] = static_cast<uint8_t>(dstR[x * 4 + 0] * (1.0f - a) + hiR[x * 4 + 0] * a);
+                    dstR[x * 4 + 1] = static_cast<uint8_t>(dstR[x * 4 + 1] * (1.0f - a) + hiR[x * 4 + 1] * a);
+                    dstR[x * 4 + 2] = static_cast<uint8_t>(dstR[x * 4 + 2] * (1.0f - a) + hiR[x * 4 + 2] * a);
+                }
+            }
+        }
+
+        // Crisp dark cartoon ink outline around the whole shark body
+        cv::polylines(patch, bodyCurve, true, inkCol, inkW, cv::LINE_AA);
+
+        // Foreground swept pectoral fin overlapping the lower side
+        const std::vector<std::pair<double, double>> pecPts = {
+            { 0.14,  0.14},
+            { 0.29,  0.19},
+            { 0.48,  0.30}, // swept tip
+            { 0.30,  0.30},
+            { 0.10,  0.23}
+        };
+        auto pecCurve = sampleSmoothCurve(pecPts, true, 3, sharkScale, mapPt);
+        drawPoly(pecCurve, bodyRed, true);
+
+        // Cheerful smiling open mouth crescent
+        const std::vector<std::pair<double, double>> mouthPts = {
+            {-0.63,  0.18}, // snout mouth corner
+            {-0.42,  0.19}, // upper smile curve
+            {-0.14,  0.11}, // wide grin corner
+            {-0.22,  0.25}, // lower cheek curve
+            {-0.40,  0.31}, // bottom grin arc
+            {-0.55,  0.27}  // front lower lip
+        };
+        auto mouthCurve = sampleSmoothCurve(mouthPts, true, 4, sharkScale, mapPt);
+        drawPoly(mouthCurve, mouthDark, false);
+
+        // Crisp cute white cartoon teeth along upper and lower jaw
+        auto drawTooth = [&](double ax, double ay, double bx, double by, double tipX, double tipY) {
+            std::vector<cv::Point> tri = {
+                mapPt(ax * sharkScale, ay * sharkScale),
+                mapPt(bx * sharkScale, by * sharkScale),
+                mapPt(tipX * sharkScale, tipY * sharkScale)
+            };
+            const cv::Point* arr = tri.data();
+            int n = 3;
+            cv::fillPoly(patch, &arr, &n, 1, toothWhite, cv::LINE_AA);
+        };
+        // 5 upper teeth
+        drawTooth(-0.58, 0.18, -0.50, 0.19, -0.53, 0.24);
+        drawTooth(-0.49, 0.19, -0.40, 0.18, -0.44, 0.25);
+        drawTooth(-0.39, 0.18, -0.30, 0.16, -0.34, 0.24);
+        drawTooth(-0.29, 0.16, -0.21, 0.14, -0.25, 0.21);
+        drawTooth(-0.21, 0.14, -0.15, 0.12, -0.18, 0.18);
+        // 4 lower teeth
+        drawTooth(-0.52, 0.28, -0.44, 0.30, -0.48, 0.24);
+        drawTooth(-0.43, 0.30, -0.35, 0.30, -0.39, 0.24);
+        drawTooth(-0.34, 0.30, -0.26, 0.27, -0.30, 0.22);
+        drawTooth(-0.26, 0.27, -0.19, 0.22, -0.23, 0.19);
+        // Re-stroke mouth rim cleanly over tooth roots
+        cv::polylines(patch, mouthCurve, true, inkCol, std::max(1, thinLine), cv::LINE_AA);
+
+        // Expressive glossy eye + white specular sparkle dot
+        cv::Point eyePt = mapPt(-0.26 * sharkScale, -0.01 * sharkScale);
+        const int eyeRad = std::max(2, static_cast<int>(std::round(static_cast<double>(badgeH) / 28.0)));
+        cv::circle(patch, eyePt, eyeRad, inkCol, cv::FILLED, cv::LINE_AA);
+        cv::Point hiDot = mapPt(-0.28 * sharkScale, -0.03 * sharkScale);
+        const int hiRad = std::max(1, eyeRad / 3);
+        cv::circle(patch, hiDot, hiRad, toothWhite, cv::FILLED, cv::LINE_AA);
+
+        // Three delicate curved gill slits behind the cheek
+        const cv::Scalar gillCol(64, 14, 18, 220);
+        for (int g = 0; g < 3; ++g) {
+            const double gx = 0.01 + g * 0.052;
+            const std::vector<std::pair<double, double>> gPts = {
+                {gx - 0.015, -0.05 + g * 0.006},
+                {gx + 0.015,  0.03 + g * 0.005},
+                {gx - 0.012,  0.11 - g * 0.008}
+            };
+            auto gCurve = sampleSmoothCurve(gPts, false, 4, sharkScale, mapPt);
+            cv::polylines(patch, gCurve, false, gillCol, std::max(1, thinLine), cv::LINE_AA);
+        }
+    } else {
+        // Sleek minimal geometric coral-red shark silhouette
+        static const std::array<std::pair<double, double>, 20> kSharkPoly = {{
+            { 0.72, -0.02}, // snout tip
+            { 0.54, -0.13}, // forehead
+            { 0.30, -0.18}, // upper back
+            { 0.12, -0.20}, // dorsal front base
+            {-0.08, -0.44}, // dorsal fin peak
+            {-0.10, -0.19}, // dorsal rear notch
+            {-0.34, -0.13}, // rear back
+            {-0.52, -0.06}, // tail peduncle top
+            {-0.74, -0.32}, // upper tail fin tip
+            {-0.63, -0.02}, // tail fork
+            {-0.69,  0.24}, // lower tail fin tip
+            {-0.50,  0.08}, // tail peduncle bottom
+            {-0.27,  0.12}, // rear belly
+            {-0.21,  0.20}, // pelvic fin tip
+            {-0.13,  0.13}, // mid belly
+            { 0.02,  0.15}, // pectoral rear base
+            {-0.07,  0.33}, // pectoral fin tip
+            { 0.19,  0.15}, // pectoral front base
+            { 0.46,  0.11}, // lower jaw
+            { 0.62,  0.04}  // mouth curve
+        }};
+
+        std::vector<cv::Point> sharkPts;
+        sharkPts.reserve(kSharkPoly.size());
+        for (const auto& pt : kSharkPoly) {
+            sharkPts.push_back(mapPt(pt.first * sharkScale, pt.second * sharkScale));
+        }
+        const cv::Point* ptsArr = sharkPts.data();
+        int nPts = static_cast<int>(sharkPts.size());
+        cv::fillPoly(patch, &ptsArr, &nPts, 1, sharkFill, cv::LINE_AA);
+        cv::polylines(patch, sharkPts, true, sharkEdge, thinLine, cv::LINE_AA);
+
+        cv::Point eyePt = mapPt(0.50 * sharkScale, -0.04 * sharkScale);
+        const int eyeRad = std::max(1, badgeH / 64);
+        cv::circle(patch, eyePt, eyeRad, cv::Scalar(20, 18, 24, 245), cv::FILLED, cv::LINE_AA);
     }
-    const cv::Point* ptsArr = sharkPts.data();
-    int nPts = static_cast<int>(sharkPts.size());
-    cv::fillPoly(patch, &ptsArr, &nPts, 1, sharkFill, cv::LINE_AA);
-    cv::polylines(patch, sharkPts, true, sharkEdge, thinLine, cv::LINE_AA);
-
-    // Crisp shark eye dot
-    cv::Point eyePt = mapPt(0.50 * sharkScale, -0.04 * sharkScale);
-    const int eyeRad = std::max(1, badgeH / 64);
-    cv::circle(patch, eyePt, eyeRad, cv::Scalar(20, 18, 24, 245), cv::FILLED, cv::LINE_AA);
 
     // 5. Compact telemetry footer: Zoom % and Roll angle (with crisp vector degree symbol)
     char footBuf[64];
@@ -691,7 +912,9 @@ void drawSelectedOverlay(const ImageView& dst, const SolvedFrame& solved, const 
     if (opts.overlayMode == OverlayMode::Off) return;
     int badgeBottomY = 0;
     if (opts.overlayMode == OverlayMode::MotionGuide || opts.overlayMode == OverlayMode::Both) {
-        badgeBottomY = drawMotionGuide(dst, solved);
+        badgeBottomY = drawMotionGuide(dst, solved, /*cartoonStyle=*/true);
+    } else if (opts.overlayMode == OverlayMode::MotionGuideMinimal) {
+        badgeBottomY = drawMotionGuide(dst, solved, /*cartoonStyle=*/false);
     }
     if (opts.overlayMode == OverlayMode::DiagnosticsHud || opts.overlayMode == OverlayMode::Both) {
         drawDiagnostics(dst, solved, opts.hudText, badgeBottomY);

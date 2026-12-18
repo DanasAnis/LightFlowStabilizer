@@ -16,10 +16,11 @@ enum class AccelMode : int {
 };
 
 enum class OverlayMode : int {
-    Off            = 0, // Clean video output (default)
-    MotionGuide    = 1, // Top-left live-warped visual stabilizer motion badge
-    DiagnosticsHud = 2, // Safe-crop frame guide, center crosshair & text telemetry banner
-    Both           = 3  // Motion Guide + Diagnostics HUD
+    Off                 = 0, // Clean video output (default)
+    MotionGuide         = 1, // Top-left live-warped Motion Guide with playful Cartoon Red Shark (default when Overlay enabled)
+    MotionGuideMinimal  = 2, // Top-left live-warped Motion Guide with sleek Minimal Shark silhouette
+    DiagnosticsHud      = 3, // Safe-crop frame guide, center crosshair & text telemetry banner
+    Both                = 4  // Cartoon Shark Motion Guide + Diagnostics HUD
 };
 
 struct WarpRenderOptions {

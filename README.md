@@ -31,7 +31,7 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
   - **Exact Analytical Auto-Zoom & Crop Ratio:** Computes the exact minimum zoom across all four projected corners so black borders never appear, while **Crop Ratio** smoothly dampens isolated extreme jolts so one bad bump never ruins sharpness across the whole clip.
   - **Bit-Exact Passthrough:** Untouched or identity frames copy byte-for-byte with zero generational loss.
 - **Visual Overlays & Live Engine Readout**
-  - **Motion Guide Overlay:** Optional top-left translucent dark badge featuring a gentle coral-red shark silhouette inside a live-warped viewport frame (teal-green → amber → orange health border + live zoom & roll readout) so you can visually see how every slider affects stabilization in real time.
+  - **Motion Guide Overlay:** Optional top-left translucent dark badge featuring an original glossy cartoon red shark (**`Motion Guide`**) or sleek geometric silhouette (**`Motion Guide (Minimal)`**) inside a live-warped viewport frame (teal-green → amber → orange health border + live zoom & roll readout) so you can visually see how every slider affects stabilization in real time.
   - **Diagnostics HUD:** Safe-crop border, center crosshair, and frame/zoom/backend telemetry banner.
   - **Live Engine Indicator:** Compact read-only **Engine** line directly beneath **Acceleration** showing the active compute backend (`● GPU (CUDA)`, `● GPU (OpenGL)`, `● GPU (Vulkan)`, or `○ CPU (Multi-Core)`).
 - **Multi-Tier Cross-Vendor GPU Acceleration + Fast CPU Fallback**

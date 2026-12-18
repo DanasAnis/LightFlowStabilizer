@@ -276,6 +276,22 @@ std::string getStringParam(OfxParamSetHandle pSet, const char* name) {
     return {};
 }
 
+// Scoped OpenFX parameter edit block (safely handles hosts without paramEditBegin/End)
+struct ScopedParamEdit {
+    OfxParamSetHandle pSet{nullptr};
+    bool active{false};
+    ScopedParamEdit(OfxParamSetHandle ps, const char* name) : pSet(ps) {
+        if (pSet && gParamSuite && gParamSuite->paramEditBegin && gParamSuite->paramEditEnd) {
+            active = (gParamSuite->paramEditBegin(pSet, name) == kOfxStatOK);
+        }
+    }
+    ~ScopedParamEdit() {
+        if (active && pSet && gParamSuite && gParamSuite->paramEditEnd) {
+            gParamSuite->paramEditEnd(pSet);
+        }
+    }
+};
+
 void setStringParamSafe(OfxParamSetHandle pSet, const char* name, const std::string& val) {
     OfxParamHandle h = nullptr;
     if (gParamSuite->paramGetHandle(pSet, name, &h, nullptr) == kOfxStatOK && h) {
@@ -980,9 +996,8 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
     gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-    // Keep EvaluateOnChange = 0 so status text updates never abort/invalidate interactive renders;
-    // Stabilize and Reset explicitly trigger viewer redraws via kParamAnalysisRev.
-    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropPluginMayWrite, 0, 1);
+    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
 
     // 2. Core Stabilization Controls
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
@@ -1061,7 +1076,8 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropPersistant, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropPluginMayWrite, 0, 1);
+    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
 
     defineDouble(kParamManualZoom, "Manual Zoom",
                  "Optional additional zoom percentage on top of Auto-Zoom",
@@ -1098,11 +1114,12 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamOverlayMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Overlay");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Visual helper overlays (Off for clean output, Motion Guide for live corner badge, Diagnostics HUD for safe crop & readout)");
+        "Visual helper overlays: Off (clean output), Motion Guide (cartoon red shark badge), Motion Guide (Minimal), Diagnostics HUD, or Both");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Off");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Motion Guide");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Diagnostics HUD");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Both");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Motion Guide (Minimal)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Diagnostics HUD");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 4, "Both");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
@@ -1272,7 +1289,6 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
             inst->engineText = engStr;
             inst->dirtyEngineParam = false;
         }
-        setStringParamSafe(pSet, kParamEngineStatus, engStr);
 
         int f0 = 0, f1 = 0;
         queryClipFrameRange(srcClip, curTime, f0, f1);
@@ -1287,7 +1303,9 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
                     std::lock_guard<std::mutex> lk(inst->mtx);
                     inst->statusText = "Analysis cancelled";
                 }
+                ScopedParamEdit edit(pSet, "Cancel Analysis");
                 setStringParamSafe(pSet, kParamStatus, "Analysis cancelled");
+                setStringParamSafe(pSet, kParamEngineStatus, engStr);
                 return kOfxStatOK;
             }
             if (ok) {
@@ -1302,7 +1320,9 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
                     inst->hasSolved = true;
                     inst->statusText = summary;
                 }
+                ScopedParamEdit edit(pSet, "Stabilize");
                 setStringParamSafe(pSet, kParamStatus, summary);
+                setStringParamSafe(pSet, kParamEngineStatus, engStr);
                 const int newRev = bumpRevisionParam(pSet);
                 if (newRev >= 0) {
                     std::lock_guard<std::mutex> lk(inst->mtx);
@@ -1319,8 +1339,12 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
             inst->pendingRenderAnalysis = true;
             inst->statusText = "Analyzing on render...";
         }
-        setStringParamSafe(pSet, kParamStatus, "Analyzing on render...");
-        bumpRevisionParam(pSet);
+        {
+            ScopedParamEdit edit(pSet, "Stabilize");
+            setStringParamSafe(pSet, kParamStatus, "Analyzing on render...");
+            setStringParamSafe(pSet, kParamEngineStatus, engStr);
+            bumpRevisionParam(pSet);
+        }
         return kOfxStatOK;
     }
 
@@ -1346,9 +1370,14 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
             inst->lastStreamGray.release();
             inst->statusText = "Not analyzed - Click Stabilize";
         }
+        ScopedParamEdit edit(pSet, "Reset Analysis");
         setStringParamSafe(pSet, kParamMotionData, "");
         setStringParamSafe(pSet, kParamStatus, "Not analyzed - Click Stabilize");
-        bumpRevisionParam(pSet);
+        const int newRev = bumpRevisionParam(pSet);
+        if (newRev >= 0) {
+            std::lock_guard<std::mutex> lk(inst->mtx);
+            inst->lastDecodedRev = newRev;
+        }
         return kOfxStatOK;
     }
 
@@ -1361,6 +1390,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
             inst->engineText = engStr;
             inst->dirtyEngineParam = false;
         }
+        ScopedParamEdit edit(pSet, "Acceleration");
         setStringParamSafe(pSet, kParamEngineStatus, engStr);
         return kOfxStatOK;
     }
@@ -1397,6 +1427,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
                 }
             }
             if (changed) {
+                ScopedParamEdit edit(pSet, "Update Status");
                 setStringParamSafe(pSet, kParamStatus, summary);
             }
         }
@@ -1494,7 +1525,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     const AccelMode accelMode = static_cast<AccelMode>(
         std::clamp(getIntParam(pSet, kParamAccelMode, time, 0), 0, 3));
     const OverlayMode overlayMode = static_cast<OverlayMode>(
-        std::clamp(getIntParam(pSet, kParamOverlayMode, time, 0), 0, 3));
+        std::clamp(getIntParam(pSet, kParamOverlayMode, time, 0), 0, 4));
 
     // Helper to resolve current frame transform cleanly (shared across CUDA / OpenGL / CPU paths)
     auto resolveFrame = [&](const SolveSettings& ss, SolvedFrame& outSolved, std::string& outHud) -> bool {

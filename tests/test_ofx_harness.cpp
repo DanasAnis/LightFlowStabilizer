@@ -1346,12 +1346,13 @@ int main(int argc, char** argv) {
         gSim.srcFrames = generateShakyClip32f(640, 360, 24, true, false, false, false);
         auto instM = makeInstance();
 
-        // Check statusMsg & engineStatus EvaluateOnChange == 0
+        // Check statusMsg & engineStatus EvaluateOnChange == 1 so Lightworks immediately
+        // repaints the Status / Engine UI fields on Stabilize, Reset Analysis, and Mode switches
         int statusEval = -1, engineEval = -1;
         propGetInt(&instM->paramSet.params["statusMsg"]->props, kOfxParamPropEvaluateOnChange, 0, &statusEval);
         propGetInt(&instM->paramSet.params["engineStatus"]->props, kOfxParamPropEvaluateOnChange, 0, &engineEval);
-        if (statusEval != 0 || engineEval != 0) {
-            std::cerr << "FAIL [Test 8a]: statusMsg/engineStatus EvaluateOnChange should be 0, got "
+        if (statusEval != 1 || engineEval != 1) {
+            std::cerr << "FAIL [Test 8a]: statusMsg/engineStatus EvaluateOnChange should be 1, got "
                       << statusEval << "/" << engineEval << "\n";
             return 1;
         }
@@ -1450,8 +1451,8 @@ int main(int argc, char** argv) {
             }
             prevFrame = std::move(out);
         }
-        // Verify Motion Guide (1), Diagnostics HUD (2), and Both (3) overlays render cleanly
-        // with identical top-down orientation under rowBytes > 0 and rowBytes < 0!
+        // Verify Motion Guide (1=Cartoon), Motion Guide Minimal (2), Diagnostics HUD (3), and Both (4)
+        // overlays render cleanly with identical top-down orientation under rowBytes > 0 and rowBytes < 0!
         instM->paramSet.params["manualZoom"]->doubleVal = 0.0;
         instM->paramSet.params["zoomMode"]->intVal = 0; // Auto Fixed
         instM->paramSet.params["overlayMode"]->intVal = 0;
@@ -1463,7 +1464,7 @@ int main(int argc, char** argv) {
             cv::flip(f, fl, 0);
             flippedOvSrc.push_back(fl);
         }
-        for (int ov = 1; ov <= 3; ++ov) {
+        for (int ov = 1; ov <= 4; ++ov) {
             instM->paramSet.params["overlayMode"]->intVal = ov;
             gSim.useNegativeRowBytes = false;
             cv::Mat ovPos = renderOne(*instM, 12);
@@ -1495,7 +1496,15 @@ int main(int argc, char** argv) {
         std::cout << "  Engine readout: '" << instM->paramSet.params["engineStatus"]->strVal
                   << "' | Motion Guide & HUD overlay orientation parity: 0.00000\n";
 
-        std::cout << "[PASS] Test 8: UI defaults/labels, Engine readout, Motion Guide overlay & O(1) Manual Zoom verified\n";
+        // Verify Reset Analysis immediately restores statusMsg to default
+        clickButton(*instM, "resetBtn", 0.0);
+        if (instM->paramSet.params["statusMsg"]->strVal != "Not analyzed - Click Stabilize") {
+            std::cerr << "FAIL [Test 8f]: Reset Analysis did not reset statusMsg! got '"
+                      << instM->paramSet.params["statusMsg"]->strVal << "'\n";
+            return 1;
+        }
+
+        std::cout << "[PASS] Test 8: UI defaults/labels, Engine readout, Reset Status, Motion Guide & O(1) Manual Zoom verified\n";
         plug->mainEntry(kOfxActionDestroyInstance, instM.get(), nullptr, nullptr);
     }
 

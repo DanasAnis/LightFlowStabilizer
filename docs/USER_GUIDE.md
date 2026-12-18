@@ -96,7 +96,7 @@ What `install.sh` does:
 | **Edge Fill** | `Black` | Border fill mode (`Black`, `Mirror`, or `Replicate`) used only when **Zoom** is set to `Off`. |
 | **Tracking** | `Standard` | Resolution of the internal optical-flow tracking proxy (`Standard` = 960px, `High` = 1280px, `Fast` = 640px). Only affects analysis speed/precision—output is always full original resolution. *(Re-click **Stabilize** after changing this.)* |
 | **Split Wipe** | `1.0` | Drag left to wipe between Stabilized (left) and Original (right). Keyframable for before/after demos. |
-| **Overlay** | `Off` | **Off (Default):** Clean video output.<br>**Motion Guide:** Top-left semi-transparent dark rounded badge with a gentle coral-red shark inside a live-warped viewport frame (green = smooth, amber/orange = Crop Ratio clamping) plus live zoom & roll readout.<br>**Diagnostics HUD:** Safe-crop frame border, center crosshair, and frame/zoom/engine telemetry banner.<br>**Both:** Shows Motion Guide and Diagnostics HUD stacked cleanly without overlap. |
+| **Overlay** | `Off` | **Off (Default):** Clean video output.<br>**Motion Guide:** Top-left semi-transparent dark rounded badge with an original glossy cartoon red shark inside a live-warped viewport frame (green = smooth, amber/orange = Crop Ratio clamping) plus live zoom & roll readout.<br>**Motion Guide (Minimal):** Same live-warped corner badge with a sleek geometric coral-red shark silhouette.<br>**Diagnostics HUD:** Safe-crop frame border, center crosshair, and frame/zoom/engine telemetry banner.<br>**Both:** Shows Motion Guide (cartoon shark) and Diagnostics HUD stacked cleanly without overlap. |
 
 ---
 
