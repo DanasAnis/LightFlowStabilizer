@@ -71,6 +71,10 @@ constexpr const char* kParamSplitWipe      = "splitWipe";
 constexpr const char* kParamOverlayMode    = "overlayMode";
 constexpr const char* kParamMotionData     = "motionData";
 constexpr const char* kParamAnalysisRev    = "analysisRevision";
+constexpr const char* kParamSpacerTop      = "spacerTop";
+constexpr const char* kParamSpacerBottom   = "spacerBottom";
+constexpr const char* kParamGroupOverlay   = "groupOverlay";
+constexpr const char* kParamGroupAdvanced  = "groupAdvanced";
 
 // Host suites
 static OfxHost*               gHost          = nullptr;
@@ -955,7 +959,8 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
 
     auto defineDouble = [&](const char* name, const char* label, const char* hint,
                             double defVal, double minVal, double maxVal,
-                            double dispMin, double dispMax, bool animates) {
+                            double dispMin, double dispMax, bool animates,
+                            const char* parentGroup = nullptr) {
         OfxPropertySetHandle p = nullptr;
         gParamSuite->paramDefine(pSet, kOfxParamTypeDouble, name, &p);
         gPropSuite->propSetString(p, kOfxPropLabel, 0, label);
@@ -966,30 +971,27 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
         gPropSuite->propSetDouble(p, kOfxParamPropDisplayMin, 0, dispMin);
         gPropSuite->propSetDouble(p, kOfxParamPropDisplayMax, 0, dispMax);
         gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, animates ? 1 : 0);
+        if (parentGroup) {
+            gPropSuite->propSetString(p, kOfxParamPropParent, 0, parentGroup);
+        }
     };
 
-    auto defineBool = [&](const char* name, const char* label, const char* hint, int defVal) {
+    auto defineBool = [&](const char* name, const char* label, const char* hint, int defVal,
+                          const char* parentGroup = nullptr) {
         OfxPropertySetHandle p = nullptr;
         gParamSuite->paramDefine(pSet, kOfxParamTypeBoolean, name, &p);
         gPropSuite->propSetString(p, kOfxPropLabel, 0, label);
         gPropSuite->propSetString(p, kOfxParamPropHint, 0, hint);
         gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, defVal);
         gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+        if (parentGroup) {
+            gPropSuite->propSetString(p, kOfxParamPropParent, 0, parentGroup);
+        }
     };
 
     OfxPropertySetHandle p = nullptr;
 
-    // 1. Stabilize / Reset buttons
-    gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamAnalyzeBtn, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Stabilize");
-    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Analyze clip optical flow and compute optimal stabilization path");
-
-    gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamResetBtn, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Reset Analysis");
-    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Clear analyzed motion data and pass original video through untouched");
-
+    // 1. Status banner at very top + Core Stabilization Controls
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamStatus, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Status");
     gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "Not analyzed - Click Stabilize");
@@ -999,7 +1001,6 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetInt(p, kOfxParamPropPluginMayWrite, 0, 1);
     gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
 
-    // 2. Core Stabilization Controls
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Mode");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
@@ -1036,80 +1037,41 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
                  "Blend between raw handheld motion (0.0) and full stabilization (1.0)",
                  1.0, 0.0, 1.0, 0.0, 1.0, true);
 
-    // 3. Quality, Algorithm & Tracking Controls
-    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamPathSolver, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Path Solver");
+    auto defineSpacer = [&](const char* name) {
+        OfxPropertySetHandle sp = nullptr;
+        gParamSuite->paramDefine(pSet, kOfxParamTypeString, name, &sp);
+        gPropSuite->propSetString(sp, kOfxPropLabel, 0, " ");
+        gPropSuite->propSetString(sp, kOfxParamPropDefault, 0, "");
+        gPropSuite->propSetString(sp, kOfxParamPropStringMode, 0, kOfxParamStringIsLabel);
+        gPropSuite->propSetInt(sp, kOfxParamPropEnabled, 0, 0);
+        gPropSuite->propSetInt(sp, kOfxParamPropAnimates, 0, 0);
+        gPropSuite->propSetInt(sp, kOfxParamPropPersistant, 0, 0);
+        gPropSuite->propSetInt(sp, kOfxParamPropEvaluateOnChange, 0, 0);
+    };
+
+    // 2. Action Buttons framed by clean visual breathing room above and below
+    defineSpacer(kParamSpacerTop);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamAnalyzeBtn, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "   STABILIZE   ");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Cinematic L1 produces tripod holds and linear dolly pans; Gaussian gives classic zero-phase low-pass smoothing");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Cinematic L1");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Gaussian");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+        "Analyze clip optical flow and compute optimal stabilization path");
 
-    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamResampleQual, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Resampling");
+    gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamResetBtn, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "  Reset Analysis  ");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Pixel resampling filter: Lanczos-4 (sharpest, default), Bicubic (balanced), or Bilinear (fastest on CPU)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Lanczos-4");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Bicubic");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Bilinear");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+        "Clear analyzed motion data and pass original video through untouched");
 
-    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamAccelMode, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Acceleration");
-    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Auto uses CUDA/OpenGL/Vulkan GPU (NVIDIA, AMD, Intel) with fast multi-core CPU fallback");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Vulkan");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    defineSpacer(kParamSpacerBottom);
 
-    gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamEngineStatus, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Engine");
-    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Active compute backend currently accelerating frame warping (GPU CUDA / OpenGL / Vulkan or CPU)");
-    gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "Auto (Ready)");
-    gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
-    gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropPersistant, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropPluginMayWrite, 0, 1);
-    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
-
-    defineDouble(kParamManualZoom, "Manual Zoom",
-                 "Optional additional zoom percentage on top of Auto-Zoom",
-                 0.0, 0.0, 50.0, 0.0, 25.0, true);
-
-    defineDouble(kParamRollingShutter, "Roll Shutter",
-                 "Compensates CMOS sensor jello/skew wobble on mirrorless cameras & phones (0 = off, 0.35-0.65 typical)",
-                 0.0, 0.0, 1.0, 0.0, 1.0, false);
-
-    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamEdgeFill, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Edge Fill");
-    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "How out-of-frame borders are filled when Zoom is Off");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Black");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Mirror");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Replicate");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-
-    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamTrackQuality, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Tracking");
-    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Analysis proxy resolution: Standard (960px), High (1280px), or Fast (640px). Output is always full resolution");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Standard");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "High");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Fast");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    // 3. Collapsible Group: Compare & Overlay (open by default for quick before/after & Motion Guide access)
+    gParamSuite->paramDefine(pSet, kOfxParamTypeGroup, kParamGroupOverlay, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Compare & Overlay");
+    gPropSuite->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
 
     defineDouble(kParamSplitWipe, "Split Wipe",
                  "Drag left to compare Stabilized (left) vs Original (right)",
-                 1.0, 0.0, 1.0, 0.0, 1.0, true);
+                 1.0, 0.0, 1.0, 0.0, 1.0, true, kParamGroupOverlay);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamOverlayMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Overlay");
@@ -1122,6 +1084,88 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 4, "Both");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupOverlay);
+
+    // 4. Collapsible Group: Advanced Settings (collapsed by default so main panel fits without scrolling)
+    gParamSuite->paramDefine(pSet, kOfxParamTypeGroup, kParamGroupAdvanced, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Advanced Settings");
+    gPropSuite->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamTrackQuality, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Tracking");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Analysis proxy resolution: Standard (960px), High (1280px), or Fast (640px). Output is always full resolution");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Standard");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "High");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Fast");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupAdvanced);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamPathSolver, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Path Solver");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Cinematic L1 produces tripod holds and linear dolly pans; Gaussian gives classic zero-phase low-pass smoothing");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Cinematic L1");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Gaussian");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupAdvanced);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamResampleQual, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Resampling");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Pixel resampling filter: Lanczos-4 (sharpest, default), Bicubic (balanced), or Bilinear (fastest on CPU)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Lanczos-4");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Bicubic");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Bilinear");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupAdvanced);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamAccelMode, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Acceleration");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Auto uses CUDA/OpenGL/Vulkan GPU (NVIDIA, AMD, Intel) with fast multi-core CPU fallback");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Auto");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "CUDA");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Vulkan");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "CPU");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupAdvanced);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamEngineStatus, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Engine");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Active compute backend currently accelerating frame warping (GPU CUDA / OpenGL / Vulkan or CPU)");
+    gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "Auto (Ready)");
+    gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
+    gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropPersistant, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropPluginMayWrite, 0, 1);
+    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupAdvanced);
+
+    defineDouble(kParamManualZoom, "Manual Zoom",
+                 "Optional additional zoom percentage on top of Auto-Zoom",
+                 0.0, 0.0, 50.0, 0.0, 25.0, true, kParamGroupAdvanced);
+
+    defineDouble(kParamRollingShutter, "Roll Shutter",
+                 "Compensates CMOS sensor jello/skew wobble on mirrorless cameras & phones (0 = off, 0.35-0.65 typical)",
+                 0.0, 0.0, 1.0, 0.0, 1.0, false, kParamGroupAdvanced);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamEdgeFill, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Edge Fill");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "How out-of-frame borders are filled when Zoom is Off");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Black");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Mirror");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Replicate");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupAdvanced);
 
     // 4. Hidden persistent parameters (ensures Lightworks project save & Export clones preserve analysis!)
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamMotionData, &p);

@@ -83,10 +83,18 @@ What `install.sh` does:
 | **Smooth** | `0.35` | Strength of camera path smoothing (`0.0` = micro-jitter removal only, `0.35` = gimbal-like handheld, `0.75–1.0` = floating steadicam). |
 | **Strength** | `1.00` | Blends between raw handheld motion (`0.0`) and full stabilization (`1.0`). Keyframable! |
 
-### Quality, Tracking & Diagnostics
+### Compare & Overlay
 
 | Control | Default | What It Does |
 | :--- | :---: | :--- |
+| **Split Wipe** | `1.0` | Drag left to wipe between Stabilized (left) and Original (right). Keyframable for before/after demos. |
+| **Overlay** | `Off` | **Off (Default):** Clean video output.<br>**Motion Guide:** Top-left semi-transparent dark rounded badge with an original glossy cartoon red shark inside a live-warped viewport frame (green = smooth, amber/orange = Crop Ratio clamping) plus live zoom & roll readout.<br>**Motion Guide (Minimal):** Same live-warped corner badge with a sleek geometric coral-red shark silhouette.<br>**Diagnostics HUD:** Safe-crop frame border, center crosshair, and frame/zoom/engine telemetry banner.<br>**Both:** Shows Motion Guide (cartoon shark) and Diagnostics HUD stacked cleanly without overlap. |
+
+### Advanced Settings *(Collapsed by Default)*
+
+| Control | Default | What It Does |
+| :--- | :---: | :--- |
+| **Tracking** | `Standard` | Resolution of the internal optical-flow tracking proxy (`Standard` = 960px, `High` = 1280px, `Fast` = 640px). Only affects analysis speed/precision—output is always full original resolution. *(Re-click **STABILIZE** after changing this.)* |
 | **Path Solver** | `Cinematic L1` | **Cinematic L1:** Produces steady holds, linear pans, and natural ease-in/out.<br>**Gaussian:** Classic smooth zero-phase low-pass filter; helpful for fast erratic sports/action. |
 | **Resampling** | `Lanczos-4` | **Lanczos-4 (Default):** Sharpest output for both timeline playback and export.<br>**Bicubic:** Smooth with minimal ringing on hard graphics/text.<br>**Bilinear:** Fastest filter when editing 4K on CPU-only machines. |
 | **Acceleration** | `Auto` | **Auto:** Automatically uses zero-copy OpenFX CUDA/OpenGL if provided by the host, otherwise 4-stream pinned CUDA (NVIDIA) → Vulkan Compute (AMD/Intel/NVIDIA) → Fast Multi-Core CPU.<br>You can also force **CUDA**, **Vulkan**, or **CPU** directly. |
@@ -94,9 +102,6 @@ What `install.sh` does:
 | **Manual Zoom** | `0.0%` | Extra zoom percentage stacked on top of Auto-Zoom (or standalone when Zoom is `Off`). Keyframable. |
 | **Roll Shutter** | `0.0` | Compensates CMOS rolling-shutter ("jello"/skew) wobble on mirrorless cameras and smartphones (`0.0` = off, `0.35–0.65` typical). |
 | **Edge Fill** | `Black` | Border fill mode (`Black`, `Mirror`, or `Replicate`) used only when **Zoom** is set to `Off`. |
-| **Tracking** | `Standard` | Resolution of the internal optical-flow tracking proxy (`Standard` = 960px, `High` = 1280px, `Fast` = 640px). Only affects analysis speed/precision—output is always full original resolution. *(Re-click **Stabilize** after changing this.)* |
-| **Split Wipe** | `1.0` | Drag left to wipe between Stabilized (left) and Original (right). Keyframable for before/after demos. |
-| **Overlay** | `Off` | **Off (Default):** Clean video output.<br>**Motion Guide:** Top-left semi-transparent dark rounded badge with an original glossy cartoon red shark inside a live-warped viewport frame (green = smooth, amber/orange = Crop Ratio clamping) plus live zoom & roll readout.<br>**Motion Guide (Minimal):** Same live-warped corner badge with a sleek geometric coral-red shark silhouette.<br>**Diagnostics HUD:** Safe-crop frame border, center crosshair, and frame/zoom/engine telemetry banner.<br>**Both:** Shows Motion Guide (cartoon shark) and Diagnostics HUD stacked cleanly without overlap. |
 
 ---
 
