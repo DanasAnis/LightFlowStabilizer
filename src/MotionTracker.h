@@ -66,7 +66,8 @@ struct FrameStepMotion {
 };
 
 struct AnalysisConfig {
-    int proxyWidth{960};      // 640 (Fast), 960 (Standard), 1280 (High)
+    int proxyWidth{960};      // 640 (Fast / Fast 2x Step), 960 (Standard), 1280 (High)
+    int frameStep{1};         // 1 = every frame (Standard/High/Fast), 2 = every 2nd frame (Fast 2x Step)
     double centerMask{0.0};   // 0.0..0.7 optional center exclusion fraction
     int gridCols{8};
     int gridRows{6};

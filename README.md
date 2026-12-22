@@ -18,7 +18,7 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
   - **Translation (2-DOF):** Corrects X/Y shake only — decoupled from roll so rotating shots never leak bogus shifts.
   - All four models are derived from one bidirectional optical-flow pass, so switching modes is instantaneous with no re-analysis.
 - **Cinematographic Path Optimization & High-Speed Background Tracking (`v1.2`)**
-  - **Pipelined Multi-Threaded Optical Flow:** 3-stage pipeline overlaps host frame decoding with parallel frame preparation, reuses prebuilt LK Scharr derivative pyramids via a zero-allocation L1-cache micro-tile Shi-Tomasi corner detector, and throttles host progress updates for fast analysis on long clips.
+  - **Pipelined Multi-Threaded Optical Flow (`AVX2 + FMA`):** 3-stage pipeline overlaps host frame decoding with parallel frame preparation, uses vectorized 2-tap luma downsamplers across 32f/16u/8u and an exact upper-bound-pruned L1-cache Shi-Tomasi micro-tile corner detector, plus an optional **`Fast (2x Step)`** mode that halves host frame fetches (~2× faster on 50/60fps & smooth pans).
   - **Corridor-Constrained Cinematic L1:** Fast `O(N)` banded IRLS solver operating in `SL(3)` Lie-algebra space anticipates crop boundaries ahead of big jolts, pairs with **Gimbal Roll Smoothing** for dead-level horizons, and produces silky constant-velocity pans and ease-in/out.
   - **Gaussian:** Boundary-reflected zero-phase low-pass smoothing for fast continuous action.
   - **Drift-Safe Camera Lock:** Median-anchored corridor-constrained L1 tripod lock with strict **effective magnification protection** — stays locked like a concrete tripod on handheld shots while resisting scale-drift zoom-ins when huge moving subjects (e.g. passing trains/cars) cross the frame.
@@ -36,9 +36,9 @@ It is designed to keep you inside your NLE—stabilizing handheld footage direct
   - **Live Engine Indicator:** Compact read-only **Engine** line directly beneath **Acceleration** showing the active compute backend (`● GPU (CUDA)`, `● GPU (OpenGL)`, `● GPU (Vulkan)`, or `○ CPU (Multi-Core)`).
 - **Multi-Tier Cross-Vendor GPU Acceleration + Fast CPU Fallback**
   - **Tier 1 — Zero-Copy OpenFX CUDA & OpenGL:** Warps directly in VRAM when the host provides CUDA device pointers or OpenGL textures.
-  - **Tier 2A — 4-Stream Pinned Async CUDA (NVIDIA):** Dynamically loads `libcuda.so.1` at runtime (no CUDA Toolkit required!) with embedded forward-compatible PTX (`sm_75+`).
+  - **Tier 2A — Persistent-Worker Direct-DMA CUDA (NVIDIA):** Dedicated CUDA worker thread binds the primary context once and transfers frames directly between OpenFX buffers and VRAM (zero intermediate staging copies, ~3× faster 4K playback — ~80 fps @ 4K 16-bit / ~49 fps @ 4K 32-bit float Lanczos-4) via dynamically loaded `libcuda.so.1` / `nvcuda.dll` (no CUDA Toolkit required!).
   - **Tier 2B — Vulkan Compute (NVIDIA, AMD RADV, Intel ANV):** Dynamically loads `libvulkan.so.1` with embedded SPIR-V, prefers discrete GPUs over integrated GPUs, and skips software `llvmpipe`.
-  - **Tier 3 — Fast Multi-Core SIMD CPU Fallback:** Parallel LUT-based Lanczos-4/Bicubic engine for systems without a dedicated GPU.
+  - **Tier 3 — Fast Multi-Core `AVX2 + FMA` SIMD CPU Fallback:** Portable runtime-dispatched (`target_clones`) LUT-based Lanczos-4/Bicubic/Bilinear warpers for both 32-bit float and 16-bit integer timelines (~72 fps @ 1080p Lanczos-4, ~120 fps @ 4K Bilinear on CPU!).
 - **Built-In Cross-Platform Progress Bar** — Supports `OfxProgressSuiteV2`/`V1` plus a responsive native progress window with percentage, frame counter, ETA, and **Cancel** button on Linux (`kdialog` / `zenity` / `yad`), Windows (built-in Win32 progress window on its own UI thread), and macOS (built-in Cocoa `NSPanel` + `NSProgressIndicator`).
 
 ---
@@ -148,7 +148,7 @@ LightFlowStabilizer/
 │   ├── PathSolver.*          # Banded O(N) L1/IRLS cinematographic path & crop barrier
 │   ├── TrajectoryCodec.*     # Compact zlib + base64 persistent OFX serialization
 │   ├── FrameWarper.*         # 32f/16u/8u dispatcher + fast multi-core SIMD CPU warper
-│   ├── GpuWarperCuda.*       # Dynamic libcuda.so.1 (Zero-Copy OFX CUDA + 4-stream pinned async)
+│   ├── GpuWarperCuda.*       # Dynamic libcuda.so.1 / nvcuda.dll (Zero-Copy OFX CUDA + persistent direct-DMA worker)
 │   ├── GpuWarperGL.*         # Zero-Copy OpenFX OpenGL 3.3 Core GLSL shader
 │   ├── GpuWarperVulkan.*     # Dynamic libvulkan.so.1 cross-vendor compute warper
 │   ├── ProgressUI.*          # Native Linux progress dialog (kdialog / zenity / yad)

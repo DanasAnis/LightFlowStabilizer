@@ -64,13 +64,14 @@ What `install.sh` does:
 
 ## 3. Control Reference
 
-### Analysis Controls
+### Analysis Controls *(Top of Panel)*
 
 | Control | Description |
 | :--- | :--- |
-| **Stabilize** | Runs bidirectional optical-flow tracking across the clip and solves the initial optimal camera path. |
-| **Reset Analysis** | Clears stored motion data and returns to bit-exact original passthrough. |
 | **Status** | Read-only summary showing analyzed frame count, active mode, required auto-zoom percentage, tracking confidence, and detected shot count (if cuts exist). |
+| **Tracking** | The *only* pre-analysis setting (placed right above **STABILIZE**):<br>• **Standard (Default):** 960px proxy, every frame — balanced accuracy & speed.<br>• **High:** 1280px proxy, every frame — maximum precision for fine detail / heavy 4K telephoto.<br>• **Fast:** 640px proxy, every frame — lighter tracking while keeping full output resolution.<br>• **Fast (2x Step):** 640px proxy, samples every 2nd frame with exact mathematical half-step splitting — **~2× faster analysis in Lightworks**, great for 50/60fps footage and gentle handheld pans.<br>*(Output is always full native resolution regardless of Tracking mode.)* |
+| **STABILIZE** | Runs bidirectional optical-flow tracking across the clip and solves the initial optimal camera path. |
+| **Reset Analysis** | Clears stored motion data and returns to bit-exact original passthrough. |
 
 ### Core Stabilization Controls
 
@@ -94,10 +95,9 @@ What `install.sh` does:
 
 | Control | Default | What It Does |
 | :--- | :---: | :--- |
-| **Tracking** | `Standard` | Resolution of the internal optical-flow tracking proxy (`Standard` = 960px, `High` = 1280px, `Fast` = 640px). Only affects analysis speed/precision—output is always full original resolution. *(Re-click **STABILIZE** after changing this.)* |
 | **Path Solver** | `Cinematic L1` | **Cinematic L1:** Produces steady holds, linear pans, and natural ease-in/out.<br>**Gaussian:** Classic smooth zero-phase low-pass filter; helpful for fast erratic sports/action. |
-| **Resampling** | `Lanczos-4` | **Lanczos-4 (Default):** Sharpest output for both timeline playback and export.<br>**Bicubic:** Smooth with minimal ringing on hard graphics/text.<br>**Bilinear:** Fastest filter when editing 4K on CPU-only machines. |
-| **Acceleration** | `Auto` | **Auto:** Automatically uses zero-copy OpenFX CUDA/OpenGL if provided by the host, otherwise 4-stream pinned CUDA (NVIDIA) → Vulkan Compute (AMD/Intel/NVIDIA) → Fast Multi-Core CPU.<br>You can also force **CUDA**, **Vulkan**, or **CPU** directly. |
+| **Resampling** | `Lanczos-4` | **Lanczos-4 (Default):** Sharpest output for both timeline playback and export.<br>**Bicubic:** Smooth with minimal ringing on hard graphics/text.<br>**Bilinear:** Ultra-fast zero-PCIe `AVX2+FMA` CPU filter (~120 fps @ 4K) when cutting on CPU-only machines. |
+| **Acceleration** | `Auto` | **Auto:** Automatically uses zero-copy OpenFX CUDA/OpenGL if provided by the host, otherwise persistent-worker Direct-DMA CUDA (NVIDIA) → Vulkan Compute (AMD/Intel/NVIDIA) → Fast `AVX2+FMA` Multi-Core CPU.<br>You can also force **CUDA**, **Vulkan**, or **CPU** directly. |
 | **Engine** | *(Read-only)* | Live status line showing the active compute backend (`● GPU (CUDA)`, `● GPU (OpenGL)`, `● GPU (Vulkan)`, or `○ CPU (Multi-Core)`). |
 | **Manual Zoom** | `0.0%` | Extra zoom percentage stacked on top of Auto-Zoom (or standalone when Zoom is `Off`). Keyframable. |
 | **Roll Shutter** | `0.0` | Compensates CMOS rolling-shutter ("jello"/skew) wobble on mirrorless cameras and smartphones (`0.0` = off, `0.35–0.65` typical). |
@@ -124,7 +124,7 @@ What `install.sh` does:
 
 - **GPU Verification:** Check the **Engine** readout under **Acceleration** (`● GPU (CUDA)`, `● GPU (OpenGL)`, `● GPU (Vulkan)`, or `○ CPU (Multi-Core)`).
 - **4K Timeline Scrubbing on CPU-Only Machines:** On GPU systems, **Lanczos-4** is already fast; on CPU-only machines editing 4K, you can switch **Resampling** to `Bilinear` while cutting and switch back to `Lanczos-4` before export.
-- **Long Clips (Multi-Minute Footage):** Switch **Tracking** to `Fast` (640px proxy) before clicking **Stabilize** for faster analysis with full original output resolution.
+- **Long Clips (Multi-Minute Footage):** Switch **Tracking** right above **STABILIZE** to `Fast (2x Step)` for ~2× faster analysis on 50/60fps or smooth handheld footage (or `Fast` for every-frame 640px tracking). You can also analyze with **Lightworks Proxies enabled** (or temporarily on **8-bit** GPU precision) — because LightFlow's stored trajectory is 100% resolution- and bit-depth-independent, switching proxies off / back to 16-bit or 32-bit float renders and exports at full native 4K quality with zero re-analysis!
 - **Faster 4K Exports in Lightworks:** In Lightworks **Project → Video → GPU Precision**, `32-bit float` transfers `132 MB` per 4K frame (`265 MB` round-trip on CPU-buffered OFX paths). If your source media is standard 8-bit or 10-bit footage and you don't require HDR float headroom, switching GPU Precision to **16-bit** (or **8-bit**) cuts memory transfer by **2×–4×** and speeds up 4K exports significantly.
 - **Trimmed Clips:** Apply LightFlow *after* making rough trims on long clips so analysis only tracks the frames you actually use.
 

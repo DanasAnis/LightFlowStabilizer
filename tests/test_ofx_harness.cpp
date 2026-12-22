@@ -690,10 +690,9 @@ int main(int argc, char** argv) {
         return plug->mainEntry(kOfxActionInstanceChanged, &inst, &inArgs, nullptr);
     };
 
-    auto renderOne = [&](OfxImageEffectStruct& inst, int frameIdx) -> cv::Mat {
+    auto renderInPlace = [&](OfxImageEffectStruct& inst, int frameIdx) {
         const cv::Mat& src = gSim.srcFrames[frameIdx];
         gSim.currentDst.create(src.rows, src.cols, src.type());
-        gSim.currentDst.setTo(cv::Scalar::all(0));
         OfxPropertySetStruct inArgs;
         propSetDouble(&inArgs, kOfxPropTime, 0, static_cast<double>(frameIdx));
         gSim.inRenderAction = true;
@@ -703,6 +702,13 @@ int main(int argc, char** argv) {
             std::cerr << "FAIL: render returned status " << st << " at frame " << frameIdx << "\n";
             std::exit(1);
         }
+    };
+
+    auto renderOne = [&](OfxImageEffectStruct& inst, int frameIdx) -> cv::Mat {
+        const cv::Mat& src = gSim.srcFrames[frameIdx];
+        gSim.currentDst.create(src.rows, src.cols, src.type());
+        gSim.currentDst.setTo(cv::Scalar::all(0));
+        renderInPlace(inst, frameIdx);
         return gSim.currentDst.clone();
     };
 
@@ -1250,30 +1256,30 @@ int main(int argc, char** argv) {
             auto t1 = std::chrono::steady_clock::now();
             double analysisMs = std::chrono::duration<double, std::milli>(t1 - t0).count() / 8.0;
 
-            // 1. CUDA GPU (Multi-stream pinned async)
+            // 1. CUDA GPU (Dedicated persistent worker + zero-extra-copy DMA)
             instB->paramSet.params["accelMode"]->intVal = 1; // CUDA GPU
             instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
-            cv::Mat cudaOut = renderOne(*instB, 4); // warm up
+            cv::Mat cudaOut = renderOne(*instB, 4); // warm up + capture parity frame
             auto tCu0 = std::chrono::steady_clock::now();
-            for (int f = 0; f < 8; ++f) renderOne(*instB, f);
+            for (int f = 0; f < 8; ++f) renderInPlace(*instB, f);
             auto tCu1 = std::chrono::steady_clock::now();
             double cudaLanczosMs = std::chrono::duration<double, std::milli>(tCu1 - tCu0).count() / 8.0;
 
             // 2. Vulkan GPU (Cross-vendor NVIDIA/AMD/Intel)
             instB->paramSet.params["accelMode"]->intVal = 2; // Vulkan GPU
             instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
-            cv::Mat vkOut = renderOne(*instB, 4); // warm up
+            cv::Mat vkOut = renderOne(*instB, 4); // warm up + capture parity frame
             auto tVk0 = std::chrono::steady_clock::now();
-            for (int f = 0; f < 8; ++f) renderOne(*instB, f);
+            for (int f = 0; f < 8; ++f) renderInPlace(*instB, f);
             auto tVk1 = std::chrono::steady_clock::now();
             double vkLanczosMs = std::chrono::duration<double, std::milli>(tVk1 - tVk0).count() / 8.0;
 
-            // 3. Fast Multi-Core SIMD CPU
+            // 3. Fast Multi-Core AVX2+FMA SIMD CPU
             instB->paramSet.params["accelMode"]->intVal = 3; // CPU
             instB->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
             cv::Mat cpuOut = renderOne(*instB, 4);
             auto tCpu0 = std::chrono::steady_clock::now();
-            for (int f = 0; f < 8; ++f) renderOne(*instB, f);
+            for (int f = 0; f < 8; ++f) renderInPlace(*instB, f);
             auto tCpu1 = std::chrono::steady_clock::now();
             double cpuLanczosMs = std::chrono::duration<double, std::milli>(tCpu1 - tCpu0).count() / 8.0;
 
@@ -1286,7 +1292,7 @@ int main(int argc, char** argv) {
 
             instB->paramSet.params["resampleQuality"]->intVal = 2; // Bilinear
             auto tLin0 = std::chrono::steady_clock::now();
-            for (int f = 0; f < 8; ++f) renderOne(*instB, f);
+            for (int f = 0; f < 8; ++f) renderInPlace(*instB, f);
             auto tLin1 = std::chrono::steady_clock::now();
             double linearMs = std::chrono::duration<double, std::milli>(tLin1 - tLin0).count() / 8.0;
 
@@ -1307,7 +1313,76 @@ int main(int argc, char** argv) {
         };
         benchRes(1920, 1080, "1080p");
         benchRes(3840, 2160, "4K UHD");
-        std::cout << "[PASS] Test 6: 1080p & 4K CUDA/Vulkan/CPU benchmark + 3-way parity verified\n";
+
+        // 4K UHD 16-bit integer RGBA benchmark (Lightworks 16-bit timeline pipeline!)
+        {
+            auto frames32 = generateShakyClip32f(3840, 2160, 8, true, true, false, false);
+            std::vector<cv::Mat> frames16;
+            frames16.reserve(frames32.size());
+            for (const auto& f : frames32) {
+                cv::Mat clamped, m16;
+                cv::min(cv::max(f, 0.0f), 1.0f, clamped);
+                clamped.convertTo(m16, CV_16UC4, 65535.0);
+                frames16.push_back(std::move(m16));
+            }
+            gSim.pixelDepth = kOfxBitDepthShort;
+            gSim.srcFrames = std::move(frames16);
+
+            auto inst16 = makeInstance();
+            clickButton(*inst16, "analyzeBtn", 0.0);
+
+            inst16->paramSet.params["accelMode"]->intVal = 1; // CUDA GPU
+            inst16->paramSet.params["resampleQuality"]->intVal = 0; // Lanczos-4
+            cv::Mat cuda16 = renderOne(*inst16, 4);
+            auto tCu0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < 8; ++f) renderInPlace(*inst16, f);
+            auto tCu1 = std::chrono::steady_clock::now();
+            double cuda16Ms = std::chrono::duration<double, std::milli>(tCu1 - tCu0).count() / 8.0;
+
+            inst16->paramSet.params["accelMode"]->intVal = 2; // Vulkan GPU
+            inst16->paramSet.params["resampleQuality"]->intVal = 0;
+            cv::Mat vk16 = renderOne(*inst16, 4);
+            auto tVk0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < 8; ++f) renderInPlace(*inst16, f);
+            auto tVk1 = std::chrono::steady_clock::now();
+            double vk16Ms = std::chrono::duration<double, std::milli>(tVk1 - tVk0).count() / 8.0;
+
+            inst16->paramSet.params["accelMode"]->intVal = 3; // CPU SIMD
+            inst16->paramSet.params["resampleQuality"]->intVal = 0;
+            cv::Mat cpu16 = renderOne(*inst16, 4);
+            auto tCpu0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < 8; ++f) renderInPlace(*inst16, f);
+            auto tCpu1 = std::chrono::steady_clock::now();
+            double cpu16Ms = std::chrono::duration<double, std::milli>(tCpu1 - tCpu0).count() / 8.0;
+
+            inst16->paramSet.params["resampleQuality"]->intVal = 2; // Bilinear CPU
+            auto tLin0 = std::chrono::steady_clock::now();
+            for (int f = 0; f < 8; ++f) renderInPlace(*inst16, f);
+            auto tLin1 = std::chrono::steady_clock::now();
+            double lin16Ms = std::chrono::duration<double, std::milli>(tLin1 - tLin0).count() / 8.0;
+
+            cv::Mat dCuCpu, dVkCpu;
+            cv::absdiff(cuda16, cpu16, dCuCpu);
+            cv::absdiff(vk16, cpu16, dVkCpu);
+            double meanCuCpu16 = cv::mean(dCuCpu)[0] / 65535.0;
+            double meanVkCpu16 = cv::mean(dVkCpu)[0] / 65535.0;
+
+            std::cout << "  Bench 4K UHD (16-bit integer RGBA):\n"
+                      << "    CUDA GPU L4     : " << std::setprecision(1) << cuda16Ms << " ms/f (" << (1000.0 / cuda16Ms) << " fps)\n"
+                      << "    Vulkan GPU L4   : " << vk16Ms << " ms/f (" << (1000.0 / vk16Ms) << " fps)\n"
+                      << "    Fast CPU L4     : " << cpu16Ms << " ms/f (" << (1000.0 / cpu16Ms) << " fps)\n"
+                      << "    CPU Bilinear    : " << lin16Ms << " ms/f (" << (1000.0 / lin16Ms) << " fps)\n"
+                      << "    3-Way Parity    : CUDA-CPU=" << std::setprecision(5) << meanCuCpu16
+                      << " | Vulkan-CPU=" << meanVkCpu16 << "\n";
+
+            if (meanCuCpu16 > 0.005 || meanVkCpu16 > 0.005) {
+                std::cerr << "FAIL [Test 6-16u]: 4K 16-bit GPU vs CPU Lanczos-4 mismatch!\n";
+                std::exit(1);
+            }
+            plug->mainEntry(kOfxActionDestroyInstance, inst16.get(), nullptr, nullptr);
+            gSim.pixelDepth = kOfxBitDepthFloat;
+        }
+        std::cout << "[PASS] Test 6: 1080p & 4K (32f + 16u) CUDA/Vulkan/CPU benchmark + 3-way parity verified\n";
     }
 
     // ------------------------------------------------------------------------
@@ -1504,7 +1579,34 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::cout << "[PASS] Test 8: UI defaults/labels, Engine readout, Reset Status, Motion Guide & O(1) Manual Zoom verified\n";
+        // Verify Tracking -> Fast (2x Step) halves host clipGetImage() fetches while
+        // producing a dense, border-safe trajectory covering every frame!
+        {
+            gSim.srcFrames = generateShakyClip32f(640, 360, 40, true, false, false, false);
+            gSim.totalSourceFetches = 0;
+            instM->paramSet.params["trackQuality"]->intVal = 3; // Fast (2x Step)
+            clickButton(*instM, "analyzeBtn", 0.0);
+            const int fetches2x = gSim.totalSourceFetches;
+            const std::string st2x = instM->paramSet.params["statusMsg"]->strVal;
+            instM->paramSet.params["mode"]->intVal = 1; // Similarity
+            instM->paramSet.params["zoomMode"]->intVal = 0;
+            instM->paramSet.params["croppingRatio"]->doubleVal = 0.25;
+            instM->paramSet.params["overlayMode"]->intVal = 0;
+            int oob2x = 0;
+            for (int f = 0; f < 40; ++f) {
+                oob2x += countMagentaSentinelPixels32f(renderOne(*instM, f));
+            }
+            std::cout << "  Fast (2x Step) on 40f clip: host fetches=" << fetches2x
+                      << " | status='" << st2x << "' | oobPx=" << oob2x << "\n";
+            if (fetches2x > 26 || st2x.find("40f") == std::string::npos || oob2x > 0) {
+                std::cerr << "FAIL [Test 8g]: Fast (2x Step) failed fetch halving or dense coverage! "
+                          << "fetches=" << fetches2x << " status='" << st2x << "' oob=" << oob2x << "\n";
+                return 1;
+            }
+            instM->paramSet.params["trackQuality"]->intVal = 0; // Restore Standard
+        }
+
+        std::cout << "[PASS] Test 8: UI defaults/labels, Engine readout, Reset Status, Fast (2x Step), Motion Guide & O(1) Manual Zoom verified\n";
         plug->mainEntry(kOfxActionDestroyInstance, instM.get(), nullptr, nullptr);
     }
 
