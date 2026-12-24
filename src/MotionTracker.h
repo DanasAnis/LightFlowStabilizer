@@ -66,12 +66,22 @@ struct FrameStepMotion {
 };
 
 struct AnalysisConfig {
-    int proxyWidth{960};      // 640 (Fast / Fast 2x Step), 960 (Standard), 1280 (High)
-    int frameStep{1};         // 1 = every frame (Standard/High/Fast), 2 = every 2nd frame (Fast 2x Step)
+    int proxyWidth{960};      // Fixed target width (640/960/1280) when proxyDivisor == 0
+    int proxyDivisor{0};      // Relative scale divisor (1=Original, 2=1/2, 4=1/4, 8=1/8); 0 = fixed width
+    int frameStep{1};         // 1 = every frame, 2 = 1/2 rate (every 2nd frame)
+    uint8_t trackChoice{0};   // Exact Tracking dropdown choice index (0..7)
     double centerMask{0.0};   // 0.0..0.7 optional center exclusion fraction
     int gridCols{8};
     int gridRows{6};
     int maxFeaturesPerCell{12};
+
+    int resolveProxyWidth(int srcWidth) const {
+        if (srcWidth <= 0) return std::max(160, proxyWidth);
+        if (proxyDivisor > 0) {
+            return std::max(160, (srcWidth + proxyDivisor / 2) / proxyDivisor);
+        }
+        return std::max(160, std::min(proxyWidth, srcWidth));
+    }
 };
 
 // Lightweight view over an OFX RGBA image buffer (8u, 16u, or 32f)

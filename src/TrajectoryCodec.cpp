@@ -96,7 +96,7 @@ std::string TrajectoryCodec::encode(const TrajectoryBlob& blob) {
     PackedHeader hdr{};
     hdr.magic = kMagic;
     hdr.version = kVersion;
-    hdr.reserved = 0;
+    hdr.reserved = static_cast<uint16_t>(blob.trackMode & 0xFFu);
     hdr.count = static_cast<uint32_t>(blob.steps.size());
     hdr.aspectRatio = static_cast<float>(blob.aspectRatio);
 
@@ -189,6 +189,7 @@ bool TrajectoryCodec::decode(const std::string& encoded, TrajectoryBlob& outBlob
     outBlob.aspectRatio = (hdr.aspectRatio > 0.1f && hdr.aspectRatio < 10.0f)
                               ? static_cast<double>(hdr.aspectRatio)
                               : (16.0 / 9.0);
+    outBlob.trackMode = static_cast<uint8_t>(hdr.reserved & 0xFFu);
 
     const uint8_t* ptr = raw.data() + sizeof(PackedHeader);
     for (uint32_t i = 0; i < hdr.count; ++i) {

@@ -1598,11 +1598,45 @@ int main(int argc, char** argv) {
             }
             std::cout << "  Fast (2x Step) on 40f clip: host fetches=" << fetches2x
                       << " | status='" << st2x << "' | oobPx=" << oob2x << "\n";
-            if (fetches2x > 26 || st2x.find("40f") == std::string::npos || oob2x > 0) {
-                std::cerr << "FAIL [Test 8g]: Fast (2x Step) failed fetch halving or dense coverage! "
+            if (fetches2x > 26 || st2x.find("40f") == std::string::npos ||
+                st2x.find("Faster (640 1/2 rate)") != 0 || oob2x > 0) {
+                std::cerr << "FAIL [Test 8g]: Fast (2x Step) failed fetch halving or Tracking-first status! "
                           << "fetches=" << fetches2x << " status='" << st2x << "' oob=" << oob2x << "\n";
                 return 1;
             }
+
+            // Verify all 4 relative Tracking modes (Original, 1/2, 1/4, 1/8 size) analyze cleanly
+            // and display their exact Tracking selection first in Status & Diagnostics HUD!
+            const char* relLabels[4] = {"Original size", "1/2 size", "1/4 size", "1/8 size"};
+            for (int r = 0; r < 4; ++r) {
+                instM->paramSet.params["trackQuality"]->intVal = 4 + r;
+                clickButton(*instM, "analyzeBtn", 0.0);
+                const std::string stR = instM->paramSet.params["statusMsg"]->strVal;
+                if (stR.find(relLabels[r]) != 0 || stR.find("40f") == std::string::npos) {
+                    std::cerr << "FAIL [Test 8h]: Relative Tracking mode '" << relLabels[r]
+                              << "' status mismatch: '" << stR << "'\n";
+                    return 1;
+                }
+            }
+            // Verify persistent motionData round-trip preserves trackMode ('1/8 size') across export clone!
+            auto instClone = makeInstance();
+            copyPersistentParams(*instM, *instClone);
+            instClone->paramSet.params["trackQuality"]->intVal = 0; // Even if dropdown differs, saved trackMode wins!
+            renderOne(*instClone, 10);
+            instClone->paramSet.params["mode"]->intVal = 0; // trigger Status refresh via mode switch
+            {
+                OfxPropertySetStruct chgM;
+                propSetString(&chgM, kOfxPropName, 0, "mode");
+                propSetString(&chgM, kOfxPropChangeReason, 0, kOfxChangeUserEdited);
+                propSetDouble(&chgM, kOfxPropTime, 0, 10.0);
+                plug->mainEntry(kOfxActionInstanceChanged, instClone.get(), &chgM, nullptr);
+            }
+            if (instClone->paramSet.params["statusMsg"]->strVal.find("1/8 size") != 0) {
+                std::cerr << "FAIL [Test 8i]: Decoded export clone lost persisted trackMode! got '"
+                          << instClone->paramSet.params["statusMsg"]->strVal << "'\n";
+                return 1;
+            }
+            plug->mainEntry(kOfxActionDestroyInstance, instClone.get(), nullptr, nullptr);
             instM->paramSet.params["trackQuality"]->intVal = 0; // Restore Standard
         }
 

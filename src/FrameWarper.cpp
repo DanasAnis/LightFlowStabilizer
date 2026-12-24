@@ -1129,8 +1129,6 @@ int drawMotionGuide(const ImageView& dst, const SolvedFrame& solved, bool cartoo
     const cv::Scalar accentCol = heavyClamp ? cv::Scalar(255, 118, 56, 240)
                                : clamped    ? cv::Scalar(255, 198, 42, 240)
                                             : cv::Scalar(64, 232, 152, 240);
-    const cv::Scalar sharkFill = cv::Scalar(220, 82, 82, 232);
-    const cv::Scalar sharkEdge = cv::Scalar(255, 164, 156, 238);
 
     // 3. Live warped miniature frame outline (shows pan, tilt, roll, zoom & perspective keystone!)
     const double normHalfH = refHalfH / std::max(1.0, sScale);
@@ -1142,7 +1140,7 @@ int drawMotionGuide(const ImageView& dst, const SolvedFrame& solved, bool cartoo
     };
     cv::polylines(patch, liveFrame, true, accentCol, medLine, cv::LINE_AA);
 
-    // 4. Live warped shark emblem (Playful Cartoon Red Shark or Minimal Coral-Red Silhouette)
+    // 4. Optional Cartoon Red Shark emblem (Motion Guide) vs clean logo-free reticle (Motion Guide Minimal)
     const double sharkScale = std::min(0.88, normHalfH / 0.46);
     if (cartoonStyle) {
         // Original playful cartoon red shark facing left in an energetic upward-curved swim pose:
@@ -1317,43 +1315,14 @@ int drawMotionGuide(const ImageView& dst, const SolvedFrame& solved, bool cartoo
             cv::polylines(patch, gCurve, false, gillCol, std::max(1, thinLine), cv::LINE_AA);
         }
     } else {
-        // Sleek minimal geometric coral-red shark silhouette
-        static const std::array<std::pair<double, double>, 20> kSharkPoly = {{
-            { 0.72, -0.02}, // snout tip
-            { 0.54, -0.13}, // forehead
-            { 0.30, -0.18}, // upper back
-            { 0.12, -0.20}, // dorsal front base
-            {-0.08, -0.44}, // dorsal fin peak
-            {-0.10, -0.19}, // dorsal rear notch
-            {-0.34, -0.13}, // rear back
-            {-0.52, -0.06}, // tail peduncle top
-            {-0.74, -0.32}, // upper tail fin tip
-            {-0.63, -0.02}, // tail fork
-            {-0.69,  0.24}, // lower tail fin tip
-            {-0.50,  0.08}, // tail peduncle bottom
-            {-0.27,  0.12}, // rear belly
-            {-0.21,  0.20}, // pelvic fin tip
-            {-0.13,  0.13}, // mid belly
-            { 0.02,  0.15}, // pectoral rear base
-            {-0.07,  0.33}, // pectoral fin tip
-            { 0.19,  0.15}, // pectoral front base
-            { 0.46,  0.11}, // lower jaw
-            { 0.62,  0.04}  // mouth curve
-        }};
-
-        std::vector<cv::Point> sharkPts;
-        sharkPts.reserve(kSharkPoly.size());
-        for (const auto& pt : kSharkPoly) {
-            sharkPts.push_back(mapPt(pt.first * sharkScale, pt.second * sharkScale));
-        }
-        const cv::Point* ptsArr = sharkPts.data();
-        int nPts = static_cast<int>(sharkPts.size());
-        cv::fillPoly(patch, &ptsArr, &nPts, 1, sharkFill, cv::LINE_AA);
-        cv::polylines(patch, sharkPts, true, sharkEdge, thinLine, cv::LINE_AA);
-
-        cv::Point eyePt = mapPt(0.50 * sharkScale, -0.04 * sharkScale);
-        const int eyeRad = std::max(1, badgeH / 64);
-        cv::circle(patch, eyePt, eyeRad, cv::Scalar(20, 18, 24, 245), cv::FILLED, cv::LINE_AA);
+        // Motion Guide (Minimal): pure, logo-free geometric reticle showing live pan, tilt, roll,
+        // zoom, and perspective keystone via warped center horizon bars & origin dot.
+        const double hArm = 0.42;
+        const double vArm = normHalfH * 0.42;
+        cv::line(patch, mapPt(-hArm, 0.0), mapPt(hArm, 0.0), accentCol, thinLine, cv::LINE_AA);
+        cv::line(patch, mapPt(0.0, -vArm), mapPt(0.0, vArm), accentCol, thinLine, cv::LINE_AA);
+        const int dotRad = std::max(2, badgeH / 42);
+        cv::circle(patch, mapPt(0.0, 0.0), dotRad, accentCol, cv::FILLED, cv::LINE_AA);
     }
 
     // 5. Compact telemetry footer: Zoom % and Roll angle (with crisp vector degree symbol)

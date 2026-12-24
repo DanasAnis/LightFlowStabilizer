@@ -102,11 +102,49 @@ void estimateRobustTranslation(const std::vector<cv::Point2f>& p0,
 constexpr int kLkWinSize = 17;
 constexpr int kLkMaxLevel = 4;
 
-double computeThumbMAD(const cv::Mat& sa, const cv::Mat& sb) {
-    if (sa.empty() || sb.empty() || sa.size() != sb.size()) return 0.0;
-    cv::Mat diff;
-    cv::absdiff(sa, sb, diff);
-    return cv::mean(diff)[0] / 255.0;
+// Compute 32x18 thumbnail MAD [0..1] and Pearson correlation NCC [-1..1] in ~2 microseconds.
+// Distinguishes genuine edit cuts (high MAD / collapsed NCC) from heavy motion blur or giant
+// passing foreground objects (where sky/lighting/scene layout stays correlated).
+void computeThumbMetrics(const cv::Mat& sa, const cv::Mat& sb, double& outMad, double& outNcc) {
+    outMad = 0.0;
+    outNcc = 1.0;
+    if (sa.empty() || sb.empty() || sa.size() != sb.size() || sa.type() != CV_8UC1 || sb.type() != CV_8UC1) {
+        return;
+    }
+    const int n = sa.rows * sa.cols;
+    if (n <= 0) return;
+
+    double sumA = 0.0, sumB = 0.0, sumAbs = 0.0;
+    for (int y = 0; y < sa.rows; ++y) {
+        const uint8_t* a = sa.ptr<uint8_t>(y);
+        const uint8_t* b = sb.ptr<uint8_t>(y);
+        for (int x = 0; x < sa.cols; ++x) {
+            const double va = static_cast<double>(a[x]);
+            const double vb = static_cast<double>(b[x]);
+            sumA += va;
+            sumB += vb;
+            sumAbs += std::abs(va - vb);
+        }
+    }
+    const double invN = 1.0 / static_cast<double>(n);
+    outMad = (sumAbs * invN) / 255.0;
+
+    const double meanA = sumA * invN;
+    const double meanB = sumB * invN;
+    double cov = 0.0, varA = 0.0, varB = 0.0;
+    for (int y = 0; y < sa.rows; ++y) {
+        const uint8_t* a = sa.ptr<uint8_t>(y);
+        const uint8_t* b = sb.ptr<uint8_t>(y);
+        for (int x = 0; x < sa.cols; ++x) {
+            const double da = static_cast<double>(a[x]) - meanA;
+            const double db = static_cast<double>(b[x]) - meanB;
+            cov  += da * db;
+            varA += da * da;
+            varB += db * db;
+        }
+    }
+    const double denom = std::sqrt(varA * varB);
+    outNcc = (denom > 1e-6) ? (cov / denom) : (outMad < 0.05 ? 1.0 : 0.0);
 }
 
 struct ShiTomasiTilePeak {
@@ -768,10 +806,20 @@ FrameStepMotion MotionTracker::estimateStepPrepared(const PreparedFrameProxy& pr
     }
 
     const size_t nGood = normPrev.size();
-    const double frameMad = computeThumbMAD(prev.thumb32x18, curr.thumb32x18);
+    double frameMad = 0.0, thumbNcc = 1.0;
+    computeThumbMetrics(prev.thumb32x18, curr.thumb32x18, frameMad, thumbNcc);
+    // Require genuine visual scene change (high MAD, or uncorrelated layout with MAD > 0.11)
+    // so motion-blurred passing trains/vehicles (mad ~0.07-0.13, ncc ~0.23-0.65) never split a shot,
+    // while real edit cuts (uncorrelated ncc < 0.18 or mad > 0.22) still split cleanly!
+    const bool visualSceneJump = (frameMad > 0.22 || (frameMad > 0.11 && thumbNcc < 0.18));
 
-    if (nGood < 12 || (frameMad > 0.38 && nGood < prevPts.size() / 4)) {
-        out.flags |= FrameStepMotion::kFlagCut;
+    if (nGood < 12 || (frameMad > 0.34 && nGood < prevPts.size() / 4)) {
+        // Only flag an actual scene cut when visual layout also jumped; otherwise hold
+        // zero step motion across 1-2 heavily motion-blurred / occluded frames so PathSolver
+        // bridges smoothly without splitting a continuous shot into false sub-shots!
+        if (visualSceneJump || frameMad > 0.34) {
+            out.flags |= FrameStepMotion::kFlagCut;
+        }
         out.inlierRatio = 0.0f;
         out.inlierCount = 0;
         return out;
@@ -1146,15 +1194,15 @@ FrameStepMotion MotionTracker::estimateStepPrepared(const PreparedFrameProxy& pr
     out.inlierCount = static_cast<uint16_t>(std::min(bestInliers, 65535));
     out.inlierRatio = static_cast<float>(bestInliers) / static_cast<float>(std::max<size_t>(1, prevPts.size()));
 
-    // Final scene-cut check if coherent tracked matches genuinely collapsed.
-    // Guard against false scene cuts during fast motion-blurred whip-pans or giant passing objects
-    // (where FB-consistent flow `fbRatio` remains healthy or 2-layer clustering locked onto background,
-    // whereas real edit cuts collapse BOTH `fbRatio` and geometric inliers).
+    // Final scene-cut check: require BOTH geometric tracking collapse AND visual scene change
+    // (MAD > 0.21 or thumbnail NCC < 0.45) so motion-blurred passing vehicles/trains never
+    // split a single continuous shot into false cuts, while real edit cuts still split cleanly!
     const float fbRatio = static_cast<float>(nGood) / static_cast<float>(std::max<size_t>(1, prevPts.size()));
-    if (!switchedToBackgroundCluster &&
+    const bool trackingCollapsed =
         (bestInliers < 10 ||
          (out.inlierRatio < 0.075f && fbRatio < 0.22f) ||
-         (out.inlierRatio < 0.11f && frameMad > 0.22))) {
+         (out.inlierRatio < 0.11f && frameMad > 0.22));
+    if (!switchedToBackgroundCluster && trackingCollapsed && visualSceneJump) {
         out.flags |= FrameStepMotion::kFlagCut;
         out.H_persp = cv::Matx33d::eye();
         out.simDx = out.simDy = out.simAngle = out.simLogScale = 0.0;

@@ -73,7 +73,6 @@ constexpr const char* kParamMotionData     = "motionData";
 constexpr const char* kParamAnalysisRev    = "analysisRevision";
 constexpr const char* kParamSpacerTop      = "spacerTop";
 constexpr const char* kParamSpacerBottom   = "spacerBottom";
-constexpr const char* kParamGroupOverlay   = "groupOverlay";
 constexpr const char* kParamGroupAdvanced  = "groupAdvanced";
 
 // Host suites
@@ -315,14 +314,37 @@ int bumpRevisionParam(OfxParamSetHandle pSet) {
     return -1;
 }
 
-int proxyWidthFromChoice(int choice) {
-    if (choice == 1) return 1280; // High
-    if (choice == 2 || choice == 3) return 640; // Fast / Fast (2x Step)
-    return 960;                   // Standard
+const char* trackModeLabel(uint8_t choice) {
+    switch (choice) {
+        case 0: return "Standard (960)";
+        case 1: return "High (1280)";
+        case 2: return "Fast (640)";
+        case 3: return "Faster (640 1/2 rate)";
+        case 4: return "Original size";
+        case 5: return "1/2 size";
+        case 6: return "1/4 size";
+        case 7: return "1/8 size";
+        default: return "Standard (960)";
+    }
 }
 
-int frameStepFromChoice(int choice) {
-    return (choice == 3) ? 2 : 1; // Choice 3 = Fast (2x Step) for 50/60fps & smooth clips
+AnalysisConfig makeAnalysisConfig(int choice) {
+    const int c = std::clamp(choice, 0, 7);
+    AnalysisConfig cfg;
+    cfg.trackChoice = static_cast<uint8_t>(c);
+    cfg.centerMask  = 0.0;
+    switch (c) {
+        case 0: cfg.proxyWidth = 960;  cfg.proxyDivisor = 0; cfg.frameStep = 1; break; // Standard (960)
+        case 1: cfg.proxyWidth = 1280; cfg.proxyDivisor = 0; cfg.frameStep = 1; break; // High (1280)
+        case 2: cfg.proxyWidth = 640;  cfg.proxyDivisor = 0; cfg.frameStep = 1; break; // Fast (640)
+        case 3: cfg.proxyWidth = 640;  cfg.proxyDivisor = 0; cfg.frameStep = 2; break; // Faster (640 1/2 rate)
+        case 4: cfg.proxyWidth = 0;    cfg.proxyDivisor = 1; cfg.frameStep = 1; break; // Original size
+        case 5: cfg.proxyWidth = 0;    cfg.proxyDivisor = 2; cfg.frameStep = 1; break; // 1/2 size
+        case 6: cfg.proxyWidth = 0;    cfg.proxyDivisor = 4; cfg.frameStep = 1; break; // 1/4 size
+        case 7: cfg.proxyWidth = 0;    cfg.proxyDivisor = 8; cfg.frameStep = 1; break; // 1/8 size
+        default: cfg.proxyWidth = 960; cfg.proxyDivisor = 0; cfg.frameStep = 1; break;
+    }
+    return cfg;
 }
 
 // Compute exact matrix square root X (X * X = H) for a near-identity 3x3 homography via
@@ -534,17 +556,13 @@ std::string resolveEngineIndicator(AccelMode accelMode, const std::string& lastB
     return "\xE2\x97\x8B CPU (Multi-Core)";
 }
 
-std::string formatStatusSummary(const SolvedTrajectory& solved, StabilizeMode mode, bool streaming) {
-    const char* modeName = (mode == StabilizeMode::Perspective)        ? "Perspective"
-                         : (mode == StabilizeMode::Similarity)         ? "Similarity"
-                         : (mode == StabilizeMode::TranslationHorizon) ? "Trans+Horizon"
-                                                                       : "Translation";
+std::string formatStatusSummary(const SolvedTrajectory& solved, uint8_t trackMode, bool streaming) {
     std::ostringstream oss;
+    oss << trackModeLabel(trackMode) << " | ";
     if (streaming) oss << "Stream ";
-    oss << solved.totalFrames << "f | " << modeName
-        << " | +" << std::fixed << std::setprecision(1)
-        << std::max(0.0, (solved.maxAppliedZoom - 1.0) * 100.0) << "%"
-        << " | " << static_cast<int>(std::round(solved.avgInlierRatio * 100.0)) << "%";
+    oss << solved.totalFrames << "f | Zoom +" << std::fixed << std::setprecision(1)
+        << std::max(0.0, (solved.maxAppliedZoom - 1.0) * 100.0) << "% | Track "
+        << static_cast<int>(std::round(solved.avgInlierRatio * 100.0)) << "%";
     if (solved.segmentCount > 1) {
         oss << " | " << solved.segmentCount << " shots";
     }
@@ -604,7 +622,8 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
             ImageView v = wrapOfxImage(img);
             if (v.valid) {
                 newBlob.aspectRatio = static_cast<double>(v.width) / static_cast<double>(std::max(1, v.height));
-                cv::Mat raw0 = MotionTracker::buildRawLumaProxy(v, cfg.proxyWidth);
+                newBlob.trackMode   = cfg.trackChoice;
+                cv::Mat raw0 = MotionTracker::buildRawLumaProxy(v, cfg.resolveProxyWidth(v.width));
                 gEffectSuite->clipReleaseImage(img);
                 firstProxy = MotionTracker::prepareFrameProxy(raw0, f, cfg, false, false);
                 anchorHash = firstProxy.hash;
@@ -835,14 +854,16 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
             if (showProgress) {
                 const double elapsedSec = std::chrono::duration<double>(nowTp - tStart).count();
                 std::ostringstream lbl;
-                lbl << (frameStep > 1 ? "Fast 2x analysis: frame " : "Analyzing optical flow: frame ")
+                lbl << (frameStep > 1 ? "Fast 2x: frame " : "Analyzing: frame ")
                     << doneFrames << " / " << span
                     << " (" << static_cast<int>(std::round(frac * 100.0)) << "%)";
                 if (doneSamples >= 4 && elapsedSec > 0.2) {
+                    const double liveFps = static_cast<double>(doneFrames) / elapsedSec;
+                    lbl << "  |  " << static_cast<int>(std::round(liveFps)) << " fps";
                     double remSec = (elapsedSec / static_cast<double>(doneSamples)) *
                                     static_cast<double>(totalSamples - doneSamples);
                     if (remSec >= 1.0) {
-                        lbl << " " << static_cast<int>(std::ceil(remSec)) << "s left";
+                        lbl << "  |  " << static_cast<int>(std::ceil(remSec)) << "s left";
                     }
                 }
                 if (!nativeProgress.update(frac, lbl.str())) {
@@ -858,7 +879,7 @@ bool runFullAnalysis(OfxImageEffectHandle instance,
             ImageView v = wrapOfxImage(img);
             cv::Mat rawGray;
             if (v.valid) {
-                rawGray = MotionTracker::buildRawLumaProxy(v, cfg.proxyWidth);
+                rawGray = MotionTracker::buildRawLumaProxy(v, cfg.resolveProxyWidth(v.width));
             }
             gEffectSuite->clipReleaseImage(img);
 
@@ -1101,24 +1122,21 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
 
     OfxPropertySetHandle p = nullptr;
 
-    // 1. Top Analysis Section: Status + Tracking (the ONLY pre-analysis setting) + Stabilize / Reset buttons
-    gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamStatus, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Status");
-    gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "Not analyzed - Click Stabilize");
-    gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
-    gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropPluginMayWrite, 0, 1);
-    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
-
+    // 1. Top Analysis Section: Tracking (the ONLY pre-analysis setting) -> STABILIZE / Reset -> Status
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamTrackQuality, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Tracking");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Analysis precision: Standard (960px), High (1280px), Fast (640px), or Fast (2x Step) which analyzes every 2nd frame (~2x faster for 50/60fps & smooth pans)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Standard");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "High");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Fast");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Fast (2x Step)");
+        "Tracking resolution paradigm for analysis (output is always full resolution): "
+        "Fixed target widths (Standard 960, High 1280, Fast 640, Faster 640 1/2 rate) or "
+        "Relative source scales (Original, 1/2, 1/4, 1/8 size)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Standard (960)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "High (1280)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Fast (640)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Faster (640 1/2 rate)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 4, "Original size");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 5, "1/2 size");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 6, "1/4 size");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 7, "1/8 size");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
 
@@ -1140,16 +1158,27 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamAnalyzeBtn, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "   STABILIZE   ");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Analyze clip optical flow and compute optimal stabilization path");
+        "Analyze clip optical flow and compute optimal stabilization path (replaces any previous analysis)");
 
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamResetBtn, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "  Reset Analysis  ");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Clear analyzed motion data and pass original video through untouched");
+        "Clear stored motion data and return to bit-exact untouched passthrough without removing the effect");
 
     defineSpacer(kParamSpacerBottom);
 
-    // 2. Live Core Stabilization Controls (all adjust instantaneously without re-analyzing)
+    gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamStatus, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Status");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Self-explanatory summary: analyzed frames | Zoom +% applied | Track % confidence (and shot count if cuts detected)");
+    gPropSuite->propSetString(p, kOfxParamPropDefault, 0, "Not analyzed - Click Stabilize");
+    gPropSuite->propSetString(p, kOfxParamPropStringMode, 0, kOfxParamStringIsSingleLine);
+    gPropSuite->propSetInt(p, kOfxParamPropEnabled, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetInt(p, kOfxParamPropPluginMayWrite, 0, 1);
+    gPropSuite->propSetInt(p, kOfxParamPropEvaluateOnChange, 0, 1);
+
+    // 2. Live Core Stabilization & Compare Controls (all adjust instantaneously without re-analyzing)
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Mode");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
@@ -1186,19 +1215,14 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
                  "Blend between raw handheld motion (0.0) and full stabilization (1.0)",
                  1.0, 0.0, 1.0, 0.0, 1.0, true);
 
-    // 3. Collapsible Group: Compare & Overlay (open by default for quick before/after & Motion Guide access)
-    gParamSuite->paramDefine(pSet, kOfxParamTypeGroup, kParamGroupOverlay, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Compare & Overlay");
-    gPropSuite->propSetInt(p, kOfxParamPropGroupOpen, 0, 1);
-
     defineDouble(kParamSplitWipe, "Split Wipe",
                  "Drag left to compare Stabilized (left) vs Original (right)",
-                 1.0, 0.0, 1.0, 0.0, 1.0, true, kParamGroupOverlay);
+                 1.0, 0.0, 1.0, 0.0, 1.0, true);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamOverlayMode, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Overlay");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Visual helper overlays: Off (clean output), Motion Guide (cartoon red shark badge), Motion Guide (Minimal), Diagnostics HUD, or Both");
+        "Visual helper overlays: Off (clean output), Motion Guide (shaded cartoon shark + live frame), Motion Guide (Minimal, clean frame without shark), Diagnostics HUD, or Both");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Off");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "Motion Guide");
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Motion Guide (Minimal)");
@@ -1206,9 +1230,8 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 4, "Both");
     gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
     gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupOverlay);
 
-    // 4. Collapsible Group: Advanced Settings (collapsed by default so main panel fits without scrolling)
+    // 3. Collapsible Group: Advanced Settings (collapsed by default so main panel fits without scrolling)
     gParamSuite->paramDefine(pSet, kOfxParamTypeGroup, kParamGroupAdvanced, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Advanced Settings");
     gPropSuite->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
@@ -1428,10 +1451,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         gEffectSuite->clipGetHandle(instance, kOfxImageEffectSimpleSourceClipName, &srcClip, nullptr);
 
         const int tqChoice = getIntParam(pSet, kParamTrackQuality, curTime, 0);
-        AnalysisConfig cfg;
-        cfg.proxyWidth = proxyWidthFromChoice(tqChoice);
-        cfg.frameStep  = frameStepFromChoice(tqChoice);
-        cfg.centerMask = 0.0;
+        AnalysisConfig cfg = makeAnalysisConfig(tqChoice);
 
         const AccelMode curAccel = static_cast<AccelMode>(
             std::clamp(getIntParam(pSet, kParamAccelMode, curTime, 0), 0, 3));
@@ -1451,7 +1471,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         queryClipFrameRange(srcClip, curTime, f0, f1);
 
         // Probe if host permits temporal clipGetImage inside instanceChanged
-        TemporalProbeResult probe = probeTemporalFetch(srcClip, f0, f1, cfg.proxyWidth);
+        TemporalProbeResult probe = probeTemporalFetch(srcClip, f0, f1, 320);
         if (probe == TemporalProbeResult::OkDistinct) {
             bool cancelled = false;
             bool ok = runFullAnalysis(instance, inst, srcClip, f0, f1, cfg, true, true, &cancelled);
@@ -1469,7 +1489,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
                 SolveSettings ss = readSolveSettings(pSet, curTime, inst->blob.aspectRatio);
                 ss.manualZoomPct = 0.0;
                 SolvedTrajectory solved = PathSolver::solve(inst->blob.steps, ss);
-                std::string summary = formatStatusSummary(solved, ss.mode, false);
+                std::string summary = formatStatusSummary(solved, inst->blob.trackMode, false);
                 {
                     std::lock_guard<std::mutex> lk(inst->mtx);
                     inst->solved = std::move(solved);
@@ -1577,7 +1597,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
                 inst->solved = PathSolver::solve(inst->blob.steps, ss);
                 inst->lastSolveKey = makeSolveKey(inst->trajectoryVersion, ss);
                 inst->hasSolved = true;
-                summary = formatStatusSummary(inst->solved, ss.mode, inst->streamingMode);
+                summary = formatStatusSummary(inst->solved, inst->blob.trackMode, inst->streamingMode);
                 if (summary != inst->statusText) {
                     inst->statusText = summary;
                     changed = true;
@@ -1651,15 +1671,12 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
 
     if (doDeferredAnalysis) {
         const int tqChoice = getIntParam(pSet, kParamTrackQuality, time, 0);
-        AnalysisConfig cfg;
-        cfg.proxyWidth = proxyWidthFromChoice(tqChoice);
-        cfg.frameStep  = frameStepFromChoice(tqChoice);
-        cfg.centerMask = 0.0;
+        AnalysisConfig cfg = makeAnalysisConfig(tqChoice);
 
         int f0 = 0, f1 = 0;
         queryClipFrameRange(srcClip, time, f0, f1);
 
-        TemporalProbeResult probe = probeTemporalFetch(srcClip, f0, f1, cfg.proxyWidth);
+        TemporalProbeResult probe = probeTemporalFetch(srcClip, f0, f1, 320);
         if (probe == TemporalProbeResult::OkDistinct) {
             runFullAnalysis(instance, inst, srcClip, f0, f1, cfg, true, false);
         } else {
@@ -1697,7 +1714,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                 inst->solved = PathSolver::solve(inst->blob.steps, baseSs);
                 inst->lastSolveKey = key;
                 inst->hasSolved = true;
-                inst->statusText = formatStatusSummary(inst->solved, baseSs.mode, inst->streamingMode);
+                inst->statusText = formatStatusSummary(inst->solved, inst->blob.trackMode, inst->streamingMode);
             }
             outHud = inst->statusText;
             const auto& fMap = inst->solved.frames;
@@ -1961,16 +1978,15 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
             isStreaming = inst->streamingMode;
         }
         if (isStreaming) {
-            AnalysisConfig cfg;
-            cfg.proxyWidth = proxyWidthFromChoice(getIntParam(pSet, kParamTrackQuality, time, 0));
-            cfg.centerMask = 0.0;
+            AnalysisConfig cfg = makeAnalysisConfig(getIntParam(pSet, kParamTrackQuality, time, 0));
 
-            cv::Mat currGray = MotionTracker::buildLumaProxy(srcView, cfg.proxyWidth);
+            cv::Mat currGray = MotionTracker::buildLumaProxy(srcView, cfg.resolveProxyWidth(srcView.width));
             uint64_t currHash = MotionTracker::computeProxyHash(currGray);
 
             std::lock_guard<std::mutex> lk(inst->mtx);
             if (inst->blob.steps.find(frameIdx) == inst->blob.steps.end()) {
                 inst->blob.aspectRatio = aspect;
+                inst->blob.trackMode   = cfg.trackChoice;
                 if (frameIdx == inst->lastStreamFrame + 1 && !inst->lastStreamGray.empty()) {
                     const FrameStepMotion* prevPtr = nullptr;
                     auto pit = inst->blob.steps.find(inst->lastStreamFrame);
@@ -2023,7 +2039,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
                 inst->solved = PathSolver::solve(inst->blob.steps, baseSs);
                 inst->lastSolveKey = key;
                 inst->hasSolved = true;
-                inst->statusText = formatStatusSummary(inst->solved, baseSs.mode, inst->streamingMode);
+                inst->statusText = formatStatusSummary(inst->solved, inst->blob.trackMode, inst->streamingMode);
             }
             hudSummary = inst->statusText;
 

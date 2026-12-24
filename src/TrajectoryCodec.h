@@ -9,6 +9,7 @@ namespace lfstab {
 
 struct TrajectoryBlob {
     double aspectRatio{16.0 / 9.0};
+    uint8_t trackMode{0}; // Tracking choice index (0..7) used during analysis
     std::map<int, FrameStepMotion> steps;
 };
 
