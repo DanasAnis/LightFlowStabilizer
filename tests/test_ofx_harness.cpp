@@ -1579,37 +1579,13 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // Verify Tracking -> Fast (2x Step) halves host clipGetImage() fetches while
-        // producing a dense, border-safe trajectory covering every frame!
+        // Verify all 3 relative Tracking modes (1/1, 1/2 default, 1/4 size) analyze cleanly,
+        // produce border-safe frames, and display their exact Tracking selection first in Status!
         {
             gSim.srcFrames = generateShakyClip32f(640, 360, 40, true, false, false, false);
-            gSim.totalSourceFetches = 0;
-            instM->paramSet.params["trackQuality"]->intVal = 3; // Fast (2x Step)
-            clickButton(*instM, "analyzeBtn", 0.0);
-            const int fetches2x = gSim.totalSourceFetches;
-            const std::string st2x = instM->paramSet.params["statusMsg"]->strVal;
-            instM->paramSet.params["mode"]->intVal = 1; // Similarity
-            instM->paramSet.params["zoomMode"]->intVal = 0;
-            instM->paramSet.params["croppingRatio"]->doubleVal = 0.25;
-            instM->paramSet.params["overlayMode"]->intVal = 0;
-            int oob2x = 0;
-            for (int f = 0; f < 40; ++f) {
-                oob2x += countMagentaSentinelPixels32f(renderOne(*instM, f));
-            }
-            std::cout << "  Fast (2x Step) on 40f clip: host fetches=" << fetches2x
-                      << " | status='" << st2x << "' | oobPx=" << oob2x << "\n";
-            if (fetches2x > 26 || st2x.find("40f") == std::string::npos ||
-                st2x.find("Faster (640 1/2 rate)") != 0 || oob2x > 0) {
-                std::cerr << "FAIL [Test 8g]: Fast (2x Step) failed fetch halving or Tracking-first status! "
-                          << "fetches=" << fetches2x << " status='" << st2x << "' oob=" << oob2x << "\n";
-                return 1;
-            }
-
-            // Verify all 4 relative Tracking modes (Original, 1/2, 1/4, 1/8 size) analyze cleanly
-            // and display their exact Tracking selection first in Status & Diagnostics HUD!
-            const char* relLabels[4] = {"Original size", "1/2 size", "1/4 size", "1/8 size"};
-            for (int r = 0; r < 4; ++r) {
-                instM->paramSet.params["trackQuality"]->intVal = 4 + r;
+            const char* relLabels[3] = {"1/1 size", "1/2 size", "1/4 size"};
+            for (int r = 0; r < 3; ++r) {
+                instM->paramSet.params["trackQuality"]->intVal = r;
                 clickButton(*instM, "analyzeBtn", 0.0);
                 const std::string stR = instM->paramSet.params["statusMsg"]->strVal;
                 if (stR.find(relLabels[r]) != 0 || stR.find("40f") == std::string::npos) {
@@ -1618,7 +1594,19 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            // Verify persistent motionData round-trip preserves trackMode ('1/8 size') across export clone!
+            instM->paramSet.params["mode"]->intVal = 1; // Similarity
+            instM->paramSet.params["zoomMode"]->intVal = 0;
+            instM->paramSet.params["croppingRatio"]->doubleVal = 0.25;
+            instM->paramSet.params["overlayMode"]->intVal = 0;
+            int oobPx = 0;
+            for (int f = 0; f < 40; ++f) {
+                oobPx += countMagentaSentinelPixels32f(renderOne(*instM, f));
+            }
+            if (oobPx > 0) {
+                std::cerr << "FAIL [Test 8g]: 1/4 size tracking produced OOB pixels: " << oobPx << "\n";
+                return 1;
+            }
+            // Verify persistent motionData round-trip preserves trackMode ('1/4 size') across export clone!
             auto instClone = makeInstance();
             copyPersistentParams(*instM, *instClone);
             instClone->paramSet.params["trackQuality"]->intVal = 0; // Even if dropdown differs, saved trackMode wins!
@@ -1631,16 +1619,16 @@ int main(int argc, char** argv) {
                 propSetDouble(&chgM, kOfxPropTime, 0, 10.0);
                 plug->mainEntry(kOfxActionInstanceChanged, instClone.get(), &chgM, nullptr);
             }
-            if (instClone->paramSet.params["statusMsg"]->strVal.find("1/8 size") != 0) {
+            if (instClone->paramSet.params["statusMsg"]->strVal.find("1/4 size") != 0) {
                 std::cerr << "FAIL [Test 8i]: Decoded export clone lost persisted trackMode! got '"
                           << instClone->paramSet.params["statusMsg"]->strVal << "'\n";
                 return 1;
             }
             plug->mainEntry(kOfxActionDestroyInstance, instClone.get(), nullptr, nullptr);
-            instM->paramSet.params["trackQuality"]->intVal = 0; // Restore Standard
+            instM->paramSet.params["trackQuality"]->intVal = 1; // Restore default 1/2 size
         }
 
-        std::cout << "[PASS] Test 8: UI defaults/labels, Engine readout, Reset Status, Fast (2x Step), Motion Guide & O(1) Manual Zoom verified\n";
+        std::cout << "[PASS] Test 8: UI defaults/labels, Engine readout, Reset Status, Relative Tracking (1/1, 1/2, 1/4), Motion Guide & O(1) Manual Zoom verified\n";
         plug->mainEntry(kOfxActionDestroyInstance, instM.get(), nullptr, nullptr);
     }
 

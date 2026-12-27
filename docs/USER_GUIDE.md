@@ -47,12 +47,12 @@ What `install.sh` does:
 1. **Apply the Effect:**
    Open the **VFX** tab, go to **Plugins → Stabilize**, and drag **LightFlow Stabilizer** onto your shaky clip.
    *(Until you click **STABILIZE**, your clip passes through bit-for-bit untouched.)*
-2. **Choose Tracking & Analyze:**
-   Leave **Tracking** on `Standard` (recommended) and click **STABILIZE** at the top of the panel.
+2. **Analyze the Clip:**
+   Click **STABILIZE** right at the top of the panel (uses `1/2 size` relative tracking by default).
    - A native progress window appears showing live percentage, frame progress, **live `fps`**, estimated time left, and a **Cancel** button.
    - Analysis runs once per clip and tracks all four motion models simultaneously.
-   - When finished, **Status** (directly below the buttons) updates with a clear summary starting with the Tracking mode used, such as:
-     `Standard (960) | 1626f | Zoom +8.4% | Track 92%`
+   - When finished, **Status** (directly below the buttons) updates with a clear summary starting with the Tracking scale used, such as:
+     `1/2 size | 1626f | Zoom +8.4% | Track 92%`
 3. **Tune Interactively (No Re-Analysis Needed!):**
    Switch **Mode** (`Perspective`, `Similarity`, `Translation`, `Translation + Horizon`), toggle **Camera Lock**, or adjust **Zoom**, **Crop Ratio**, **Smooth**, **Strength**, **Roll Shutter**, or **Manual Zoom**. Every change recalculates instantaneously.
 4. **Compare Before & After:**
@@ -66,14 +66,13 @@ What `install.sh` does:
 
 Everything at the top of the panel is for **analyzing** the clip; every control below **Status** updates **live without re-analyzing**.
 
-### Analysis Controls *(Top of Panel)*
+### Analysis Controls *(Compact Header at Top of Panel)*
 
 | Control | Default | What It Does & How to Use It |
 | :--- | :---: | :--- |
-| **Tracking** | `Standard (960)` | **The *only* setting you choose before clicking STABILIZE.** Includes both fixed target widths and relative source scales for easy side-by-side testing (output is always full native resolution):<br>• **Standard (`960`, Default):** Fixed 960px target width (capped at source width) — equals `1/4` on 4K, `1/2` on 1080p, native on SD.<br>• **High (`1280`):** Fixed 1280px target width for finer telephoto detail.<br>• **Fast (`640`):** Fixed 640px target width.<br>• **Faster (`640 1/2 rate`):** 640px width sampling every **2nd frame** with mathematical half-step splitting (~2× faster in Lightworks; best for 50/60fps & gentle pans).<br>• **Original size / 1/2 size / 1/4 size / 1/8 size:** Relative tracking scales proportional to your source resolution (safe floor of 160px on small clips). |
-| **STABILIZE** | *(Button)* | Scans every frame of the clip with bidirectional optical flow and stores a compact motion table inside the effect. Clicking **STABILIZE** again safely replaces the previous analysis (e.g. after trimming a clip or changing **Tracking**). A live progress bar displays frame progress, percentage, **live `fps`**, ETA, and a **Cancel** button. |
+| **STABILIZE** | *(Button)* | Scans every frame of the clip with bidirectional optical flow and stores a compact motion table inside the effect. Clicking **STABILIZE** again safely replaces the previous analysis (e.g. after trimming a clip or changing **Tracking** under *Advanced Settings*). A live progress bar displays frame progress, percentage, **live `fps`**, ETA, and a **Cancel** button. |
 | **Reset Analysis** | *(Button)* | Deletes the stored motion table and returns the clip to **bit-exact untouched passthrough** without removing the effect or losing your slider settings/templates (useful for clean A/B comparisons or clearing stale tracking data after replacing/slipping media). |
-| **Status** | *(Read-only)* | Self-explanatory summary of your analyzed clip (also shown at the start of the **Diagnostics HUD** banner), e.g. `1/4 size | 1626f | Zoom +8.4% | Track 92%`:<br>• **`1/4 size`** — Exact **Tracking** mode used for the current analysis (saved with the clip!).<br>• **`1626f`** — Total frames analyzed (confirms the whole clip was tracked).<br>• **`Zoom +8.4%`** — Current Auto-Zoom magnification applied *(if this number feels too high, raise **Crop Ratio** to preserve more sharpness)*!<br>• **`Track 92%`** — Average tracking confidence *(very low % indicates heavy motion blur or extreme foreground occlusion)*.<br>• **`N shots`** *(shown only when cuts exist)* — Number of separate shots split by automatic scene-cut detection. |
+| **Status** | *(Read-only)* | Self-explanatory summary of your analyzed clip (also shown at the start of the **Diagnostics HUD** banner), e.g. `1/2 size | 1626f | Zoom +8.4% | Track 92%`:<br>• **`1/2 size`** — Exact **Tracking** scale used for the current analysis (saved with the clip!).<br>• **`1626f`** — Total frames analyzed (confirms the whole clip was tracked).<br>• **`Zoom +8.4%`** — Current Auto-Zoom magnification applied *(if this number feels too high, raise **Crop Ratio** to preserve more sharpness)*!<br>• **`Track 92%`** — Average tracking confidence *(very low % indicates heavy motion blur or extreme foreground occlusion)*.<br>• **`N shots`** *(shown only when cuts exist)* — Number of separate shots split by automatic scene-cut detection. |
 
 ### Core Stabilization & Compare Controls *(Live — No Re-Analysis Needed)*
 
@@ -88,10 +87,11 @@ Everything at the top of the panel is for **analyzing** the clip; every control 
 | **Split Wipe** | `1.00` | Drag left to wipe between **Stabilized (left)** and **Original (right)** live in the viewer. Keyframable for before/after demos. |
 | **Overlay** | `Off` | Optional visual helper burned into the preview (remember to leave **Off** for final exports!):<br>• **Off (Default):** Clean video output.<br>• **Motion Guide:** Top-left semi-transparent dark rounded badge showing a static reference box, a live-warped viewport outline (green = smooth, amber/orange = Crop Ratio damping active), the shaded **Cartoon Red Shark**, and a live Zoom (`Z`) & Roll (`R`) readout.<br>• **Motion Guide (Minimal):** Same crisp top-left geometric reference box, live-warped viewport outline, reticle, and Zoom/Roll readout — **without the shark logo**.<br>• **Diagnostics HUD:** Full-frame safe-crop box, center crosshair, and status telemetry banner.<br>• **Both:** Stacks **Motion Guide** and **Diagnostics HUD** cleanly without overlap. |
 
-### Advanced Settings *(Collapsed by Default — All Live, No Re-Analysis Needed)*
+### Advanced Settings *(Collapsed by Default)*
 
 | Control | Default | What It Does & How to Use It |
 | :--- | :---: | :--- |
+| **Tracking** | `1/2 size` | Analysis tracking resolution relative to source size *(takes effect on next **STABILIZE** click; output is always full native resolution)*:<br>• **`1/1 size`:** Native full-frame analysis.<br>• **`1/2 size` (Default):** Half source width/height — optimal quality-to-speed balance across SD, HD, and 4K.<br>• **`1/4 size`:** Quarter source width/height (safe floor of 160px) — lightest analysis footprint on 4K/8K media. |
 | **Path Solver** | `Cinematic L1` | **Cinematic L1 (Default):** Produces steady tripod holds, clean constant-speed pans, and natural ease-in/out.<br>**Gaussian:** Classic smooth low-pass smoothing; helpful for continuous fast-moving action/sports. |
 | **Resampling** | `Lanczos-4` | Pixel interpolation filter used during **playback and export rendering** *(does not affect analysis)*:<br>• **Lanczos-4 (Default):** Sharpest detail preservation for both timeline playback and final exports.<br>• **Bicubic:** Slightly softer with minimal edge ringing on sharp text/graphics.<br>• **Bilinear:** Fastest CPU filter (~120 fps @ 4K on multi-core CPUs) when editing 4K without a dedicated GPU. |
 | **Acceleration** | `Auto` | Compute backend used for **playback and export frame warping** *(does not affect analysis)*:<br>• **Auto (Default):** Automatically picks Zero-Copy OpenFX CUDA/OpenGL if supported by the host, otherwise Direct-DMA CUDA (NVIDIA) → Vulkan Compute (AMD/Intel/NVIDIA) → Multi-Core `AVX2+FMA` CPU.<br>• You can also force **CUDA**, **Vulkan**, or **CPU** manually for testing. |
@@ -123,11 +123,10 @@ It helps to understand that **Analysis** and **Playback/Export Rendering** are t
 
 1. **Analysis Speed (Clicking `STABILIZE`):**
    - LightFlow's own optical-flow tracking runs in background CPU threads at **300–1,000+ fps** (`~1–3 ms/frame`).
-   - Inside Lightworks, **~90% of the analysis wait time is the host's own frame-fetch call (`clipGetImage`)** decoding and transferring frames to the OpenFX plugin. That is why on fast modern CPUs, `Fast`, `Standard`, and `High` Tracking modes often finish in nearly the same time!
+   - Inside Lightworks, **~90% of the analysis wait time is the host's own frame-fetch call (`clipGetImage`)** decoding and transferring frames to the OpenFX plugin. That is why on fast modern CPUs, `1/1`, `1/2`, and `1/4` Tracking sizes often finish in nearly the same time!
    - **How to speed up analysis on long multi-minute clips:**
      - **Option A (Zero Quality Loss — Best!):** Enable **Lightworks Proxies** (or temporarily switch Lightworks *Project → Video → GPU Precision* to **8-bit**) while clicking **STABILIZE**. Because LightFlow's stored motion path is **100% resolution- and bit-depth-independent**, switching proxies off / back to 16-bit or 32-bit float renders and exports at full native 4K quality with **no re-analysis needed**!
-     - **Option B (50/60fps & Gentle Pans):** Pick **`Tracking → Fast (50/60fps 2x)`** right above **STABILIZE** — it asks the host for half as many frames (~2× faster analysis).
-     - **Option C:** Apply LightFlow *after* rough-trimming long clips so only the frames you actually keep are analyzed.
+     - **Option B:** Apply LightFlow *after* rough-trimming long clips so only the frames you actually keep are analyzed.
 
 2. **Playback & Export Rendering Speed (After Analysis Is Done):**
    - Once analyzed, frame warping is accelerated by **Direct-DMA CUDA** (~80 fps @ 4K 16-bit, ~49 fps @ 4K 32-bit float, ~190 fps @ 1080p in full **Lanczos-4**), **Vulkan Compute**, or **`AVX2 + FMA` Multi-Core CPU** (~72 fps @ 1080p Lanczos-4, ~120 fps @ 4K Bilinear).
@@ -146,3 +145,9 @@ It helps to understand that **Analysis** and **Playback/Export Rendering** are t
   Switch **Mode** from `Perspective` to `Similarity`, `Translation + Horizon`, or `Translation`.
 - **Re-analyzing after trimming or replacing a clip:**
   Click **Reset Analysis** and then **STABILIZE** again to refresh the motion table for the new frame range.
+
+---
+
+## 7. Credits & Acknowledgements
+
+Special thanks to **hugly** (from the Lightworks community forum) for extensive cross-platform testing, real-world performance benchmarking, and invaluable UI, overlay, and workflow feedback that shaped LightFlow Stabilizer.

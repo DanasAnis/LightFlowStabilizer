@@ -1200,8 +1200,8 @@ FrameStepMotion MotionTracker::estimateStepPrepared(const PreparedFrameProxy& pr
     const float fbRatio = static_cast<float>(nGood) / static_cast<float>(std::max<size_t>(1, prevPts.size()));
     const bool trackingCollapsed =
         (bestInliers < 10 ||
-         (out.inlierRatio < 0.075f && fbRatio < 0.22f) ||
-         (out.inlierRatio < 0.11f && frameMad > 0.22));
+         (out.inlierRatio < 0.10f && fbRatio < 0.26f) ||
+         (out.inlierRatio < 0.12f && frameMad > 0.22));
     if (!switchedToBackgroundCluster && trackingCollapsed && visualSceneJump) {
         out.flags |= FrameStepMotion::kFlagCut;
         out.H_persp = cv::Matx33d::eye();

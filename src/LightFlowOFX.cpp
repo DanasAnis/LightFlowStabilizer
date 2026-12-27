@@ -71,8 +71,6 @@ constexpr const char* kParamSplitWipe      = "splitWipe";
 constexpr const char* kParamOverlayMode    = "overlayMode";
 constexpr const char* kParamMotionData     = "motionData";
 constexpr const char* kParamAnalysisRev    = "analysisRevision";
-constexpr const char* kParamSpacerTop      = "spacerTop";
-constexpr const char* kParamSpacerBottom   = "spacerBottom";
 constexpr const char* kParamGroupAdvanced  = "groupAdvanced";
 
 // Host suites
@@ -316,33 +314,30 @@ int bumpRevisionParam(OfxParamSetHandle pSet) {
 
 const char* trackModeLabel(uint8_t choice) {
     switch (choice) {
-        case 0: return "Standard (960)";
-        case 1: return "High (1280)";
-        case 2: return "Fast (640)";
-        case 3: return "Faster (640 1/2 rate)";
-        case 4: return "Original size";
+        case 0: return "1/1 size";
+        case 1: return "1/2 size";
+        case 2: return "1/4 size";
+        // Backward-compatible labels for projects saved by v1.2.4 A/B builds
+        case 4: return "1/1 size";
         case 5: return "1/2 size";
         case 6: return "1/4 size";
         case 7: return "1/8 size";
-        default: return "Standard (960)";
+        default: return "1/2 size";
     }
 }
 
 AnalysisConfig makeAnalysisConfig(int choice) {
-    const int c = std::clamp(choice, 0, 7);
+    const int c = std::clamp(choice, 0, 2);
     AnalysisConfig cfg;
     cfg.trackChoice = static_cast<uint8_t>(c);
     cfg.centerMask  = 0.0;
+    cfg.proxyWidth  = 0;
+    cfg.frameStep   = 1;
     switch (c) {
-        case 0: cfg.proxyWidth = 960;  cfg.proxyDivisor = 0; cfg.frameStep = 1; break; // Standard (960)
-        case 1: cfg.proxyWidth = 1280; cfg.proxyDivisor = 0; cfg.frameStep = 1; break; // High (1280)
-        case 2: cfg.proxyWidth = 640;  cfg.proxyDivisor = 0; cfg.frameStep = 1; break; // Fast (640)
-        case 3: cfg.proxyWidth = 640;  cfg.proxyDivisor = 0; cfg.frameStep = 2; break; // Faster (640 1/2 rate)
-        case 4: cfg.proxyWidth = 0;    cfg.proxyDivisor = 1; cfg.frameStep = 1; break; // Original size
-        case 5: cfg.proxyWidth = 0;    cfg.proxyDivisor = 2; cfg.frameStep = 1; break; // 1/2 size
-        case 6: cfg.proxyWidth = 0;    cfg.proxyDivisor = 4; cfg.frameStep = 1; break; // 1/4 size
-        case 7: cfg.proxyWidth = 0;    cfg.proxyDivisor = 8; cfg.frameStep = 1; break; // 1/8 size
-        default: cfg.proxyWidth = 960; cfg.proxyDivisor = 0; cfg.frameStep = 1; break;
+        case 0: cfg.proxyDivisor = 1; break; // 1/1 size
+        case 1: cfg.proxyDivisor = 2; break; // 1/2 size (default)
+        case 2: cfg.proxyDivisor = 4; break; // 1/4 size
+        default: cfg.proxyDivisor = 2; break;
     }
     return cfg;
 }
@@ -1122,39 +1117,7 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
 
     OfxPropertySetHandle p = nullptr;
 
-    // 1. Top Analysis Section: Tracking (the ONLY pre-analysis setting) -> STABILIZE / Reset -> Status
-    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamTrackQuality, &p);
-    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Tracking");
-    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
-        "Tracking resolution paradigm for analysis (output is always full resolution): "
-        "Fixed target widths (Standard 960, High 1280, Fast 640, Faster 640 1/2 rate) or "
-        "Relative source scales (Original, 1/2, 1/4, 1/8 size)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "Standard (960)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "High (1280)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "Fast (640)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 3, "Faster (640 1/2 rate)");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 4, "Original size");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 5, "1/2 size");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 6, "1/4 size");
-    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 7, "1/8 size");
-    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 0);
-    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
-
-    auto defineSpacer = [&](const char* name) {
-        OfxPropertySetHandle sp = nullptr;
-        gParamSuite->paramDefine(pSet, kOfxParamTypeString, name, &sp);
-        gPropSuite->propSetString(sp, kOfxPropLabel, 0, " ");
-        gPropSuite->propSetString(sp, kOfxParamPropDefault, 0, "");
-        gPropSuite->propSetString(sp, kOfxParamPropStringMode, 0, kOfxParamStringIsLabel);
-        gPropSuite->propSetInt(sp, kOfxParamPropEnabled, 0, 0);
-        gPropSuite->propSetInt(sp, kOfxParamPropAnimates, 0, 0);
-        gPropSuite->propSetInt(sp, kOfxParamPropPersistant, 0, 0);
-        gPropSuite->propSetInt(sp, kOfxParamPropEvaluateOnChange, 0, 0);
-    };
-
-    // Action Buttons framed by clean visual breathing room above and below
-    defineSpacer(kParamSpacerTop);
-
+    // 1. Compact Top Header: STABILIZE / Reset Analysis -> Status
     gParamSuite->paramDefine(pSet, kOfxParamTypePushButton, kParamAnalyzeBtn, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "   STABILIZE   ");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
@@ -1164,8 +1127,6 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "  Reset Analysis  ");
     gPropSuite->propSetString(p, kOfxParamPropHint, 0,
         "Clear stored motion data and return to bit-exact untouched passthrough without removing the effect");
-
-    defineSpacer(kParamSpacerBottom);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeString, kParamStatus, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Status");
@@ -1235,6 +1196,18 @@ OfxStatus actionDescribeInContext(OfxImageEffectHandle effect, OfxPropertySetHan
     gParamSuite->paramDefine(pSet, kOfxParamTypeGroup, kParamGroupAdvanced, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Advanced Settings");
     gPropSuite->propSetInt(p, kOfxParamPropGroupOpen, 0, 0);
+
+    gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamTrackQuality, &p);
+    gPropSuite->propSetString(p, kOfxPropLabel, 0, "Tracking");
+    gPropSuite->propSetString(p, kOfxParamPropHint, 0,
+        "Analysis tracking resolution relative to source size (output is always full resolution): "
+        "1/1 size (native), 1/2 size (default), or 1/4 size (fastest)");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 0, "1/1 size");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 1, "1/2 size");
+    gPropSuite->propSetString(p, kOfxParamPropChoiceOption, 2, "1/4 size");
+    gPropSuite->propSetInt(p, kOfxParamPropDefault, 0, 1); // 1/2 size default
+    gPropSuite->propSetInt(p, kOfxParamPropAnimates, 0, 0);
+    gPropSuite->propSetString(p, kOfxParamPropParent, 0, kParamGroupAdvanced);
 
     gParamSuite->paramDefine(pSet, kOfxParamTypeChoice, kParamPathSolver, &p);
     gPropSuite->propSetString(p, kOfxPropLabel, 0, "Path Solver");
@@ -1450,7 +1423,7 @@ OfxStatus actionInstanceChanged(OfxImageEffectHandle instance,
         OfxImageClipHandle srcClip = nullptr;
         gEffectSuite->clipGetHandle(instance, kOfxImageEffectSimpleSourceClipName, &srcClip, nullptr);
 
-        const int tqChoice = getIntParam(pSet, kParamTrackQuality, curTime, 0);
+        const int tqChoice = getIntParam(pSet, kParamTrackQuality, curTime, 1);
         AnalysisConfig cfg = makeAnalysisConfig(tqChoice);
 
         const AccelMode curAccel = static_cast<AccelMode>(
@@ -1670,7 +1643,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
     }
 
     if (doDeferredAnalysis) {
-        const int tqChoice = getIntParam(pSet, kParamTrackQuality, time, 0);
+        const int tqChoice = getIntParam(pSet, kParamTrackQuality, time, 1);
         AnalysisConfig cfg = makeAnalysisConfig(tqChoice);
 
         int f0 = 0, f1 = 0;
@@ -1978,7 +1951,7 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
             isStreaming = inst->streamingMode;
         }
         if (isStreaming) {
-            AnalysisConfig cfg = makeAnalysisConfig(getIntParam(pSet, kParamTrackQuality, time, 0));
+            AnalysisConfig cfg = makeAnalysisConfig(getIntParam(pSet, kParamTrackQuality, time, 1));
 
             cv::Mat currGray = MotionTracker::buildLumaProxy(srcView, cfg.resolveProxyWidth(srcView.width));
             uint64_t currHash = MotionTracker::computeProxyHash(currGray);

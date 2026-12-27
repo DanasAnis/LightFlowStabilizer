@@ -167,6 +167,12 @@ LightFlowStabilizer/
 - **Windows (Win64 — No Compiling Required):** Every push/release automatically builds a standalone, statically linked **`LightFlowStabilizer-Win64.zip`** via GitHub Actions (zero external OpenCV/zlib/CRT DLL dependencies). Windows users simply unzip it and double-click **`install_windows.bat`** to install into `C:\Program Files\Common Files\OFX\Plugins\` and refresh Lightworks' OpenFX cache.
 - **macOS (Universal: Apple Silicon & Intel — No Compiling Required):** Automated GitHub Actions builds produce a self-contained static Universal 2 **`LightFlowStabilizer-macOS-Universal.zip`** (`arm64` + `x86_64`, macOS 12+) with a native Cocoa progress bar (`src/ProgressUI_mac.mm`) and 1-click **`install_macos.command`** installer. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
+## Credits & Acknowledgements
+
+Special thanks to **hugly** (Lightworks community forum) for extensive Windows & Lightworks testing, detailed performance benchmarking, and invaluable UI, overlay, and workflow feedback that directly shaped LightFlow Stabilizer.
+
+> Also looking for a standalone desktop version with hardware `NVDEC`/`NVENC` batch processing and built-in benchmarking? Check out **[LightFlowStabilizer-App](https://github.com/DanasAnis/LightFlowStabilizer-App)**.
+
 ## Support This Project
 
 LightFlow Stabilizer is completely free and open-source. Building, testing, and refining these plugins takes meaningful time and resources — if this tool helps your editing workflow and you would like to support ongoing development, any contribution via **[PayPal](https://paypal.me/DanasAnis)** is deeply appreciated. Thank you!
