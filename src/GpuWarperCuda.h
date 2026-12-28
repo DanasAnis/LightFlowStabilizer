@@ -36,6 +36,14 @@ public:
                            bool clampNegRgb,
                            void* hostCudaStream);
 
+    // Synchronize hostCudaStream and copy a host-provided CUDA device buffer (VRAM) to/from
+    // CPU memory on the host's active CUDA context (used for visual overlays or CPU fallback
+    // when kOfxImageEffectPropCudaEnabled == 1 so VRAM pointers are never dereferenced on CPU).
+    bool downloadDeviceBuffer(const void* devPtr, int width, int height, int devRowBytes,
+                              int bitDepth, cv::Mat& outHostMat, void* hostCudaStream);
+    bool uploadDeviceBuffer(const cv::Mat& hostMat, void* devPtr, int width, int height,
+                            int devRowBytes, int bitDepth, void* hostCudaStream);
+
     // High-throughput pinned-memory multi-stream warp for CPU-buffered hosts (Lightworks).
     bool warpHostBuffers(const cv::Mat& srcMat,
                          cv::Mat& dstMat,

@@ -8,12 +8,12 @@ on:
       runner:
         description: 'macOS runner pool'
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-15'
         type: choice
         options:
-          - macos-15-intel
           - macos-15
           - macos-latest
+          - macos-15-intel
 
 concurrency:
   group: macos-ofx-${{ github.ref }}
@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   build-macos-universal:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     env:
       OPENCV_VER: "4.10.0"
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -142,7 +142,7 @@ jobs:
         run: |
           set -e
           BUNDLE="build-universal/LightFlowStabilizer.ofx.bundle"
-          VER="1.1.2"
+          VER="1.2.6"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF#refs/tags/v}"
           fi

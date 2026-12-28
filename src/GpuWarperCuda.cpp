@@ -469,6 +469,74 @@ struct GpuWarperCuda::Impl {
         return true;
     }
 
+    bool downloadDeviceLocked(const void* devPtr, int width, int height, int devRowBytes,
+                              int bitDepth, cv::Mat& outHostMat, void* hostCudaStream) {
+        if (!devPtr || width <= 0 || height <= 0 || devRowBytes <= 0) return false;
+        if (!api.load()) return false;
+
+        CUcontext curCtx = nullptr;
+        if (api.cuCtxGetCurrent(&curCtx) != CUDA_SUCCESS || !curCtx) {
+            return false;
+        }
+
+        const size_t pixBytes = (bitDepth == 32) ? 16u : (bitDepth == 16 ? 8u : 4u);
+        const int cvType = (bitDepth == 32) ? CV_32FC4 : (bitDepth == 16 ? CV_16UC4 : CV_8UC4);
+        const size_t widthBytes = static_cast<size_t>(width) * pixBytes;
+        if (static_cast<size_t>(devRowBytes) < widthBytes) return false;
+
+        // Ensure upstream host GPU work / warp kernel on hostCudaStream has completed before D2H copy
+        CUstream stream = reinterpret_cast<CUstream>(hostCudaStream);
+        if (api.cuStreamSynchronize(stream) != CUDA_SUCCESS) {
+            return false;
+        }
+
+        outHostMat.create(height, width, cvType);
+        CUDA_MEMCPY2D_MIN cp{};
+        cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+        cp.srcDevice     = reinterpret_cast<CUdeviceptr>(devPtr);
+        cp.srcPitch      = static_cast<size_t>(devRowBytes);
+        cp.dstMemoryType = CU_MEMORYTYPE_HOST;
+        cp.dstHost       = outHostMat.data;
+        cp.dstPitch      = outHostMat.step[0];
+        cp.WidthInBytes  = widthBytes;
+        cp.Height        = static_cast<size_t>(height);
+        return api.cuMemcpy2D(&cp) == CUDA_SUCCESS;
+    }
+
+    bool uploadDeviceLocked(const cv::Mat& hostMat, void* devPtr, int width, int height,
+                            int devRowBytes, int bitDepth, void* hostCudaStream) {
+        if (!devPtr || hostMat.empty() || width <= 0 || height <= 0 || devRowBytes <= 0) return false;
+        if (hostMat.cols != width || hostMat.rows != height) return false;
+        if (!api.load()) return false;
+
+        CUcontext curCtx = nullptr;
+        if (api.cuCtxGetCurrent(&curCtx) != CUDA_SUCCESS || !curCtx) {
+            return false;
+        }
+
+        const size_t pixBytes = (bitDepth == 32) ? 16u : (bitDepth == 16 ? 8u : 4u);
+        const size_t widthBytes = static_cast<size_t>(width) * pixBytes;
+        if (hostMat.elemSize() != pixBytes || static_cast<size_t>(devRowBytes) < widthBytes) {
+            return false;
+        }
+
+        CUstream stream = reinterpret_cast<CUstream>(hostCudaStream);
+        if (stream) {
+            api.cuStreamSynchronize(stream);
+        }
+
+        CUDA_MEMCPY2D_MIN cp{};
+        cp.srcMemoryType = CU_MEMORYTYPE_HOST;
+        cp.srcHost       = hostMat.data;
+        cp.srcPitch      = hostMat.step[0];
+        cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        cp.dstDevice     = reinterpret_cast<CUdeviceptr>(devPtr);
+        cp.dstPitch      = static_cast<size_t>(devRowBytes);
+        cp.WidthInBytes  = widthBytes;
+        cp.Height        = static_cast<size_t>(height);
+        return api.cuMemcpy2D(&cp) == CUDA_SUCCESS;
+    }
+
     bool warpHostLocked(const cv::Mat& srcMat, cv::Mat& dstMat, int bitDepth,
                         const cv::Matx33d& invH_px, const WarpRenderOptions& opts, bool clampNegRgb) {
         if (!initStandaloneLocked()) return false;
@@ -542,6 +610,18 @@ bool GpuWarperCuda::warpDeviceBuffers(const void* srcDevPtr, int srcW, int srcH,
     return impl_->warpDeviceLocked(srcDevPtr, srcW, srcH, srcRowBytes,
                                    dstDevPtr, dstW, dstH, dstRowBytes,
                                    bitDepth, invH_px, opts, clampNegRgb, hostCudaStream);
+}
+
+bool GpuWarperCuda::downloadDeviceBuffer(const void* devPtr, int width, int height, int devRowBytes,
+                                         int bitDepth, cv::Mat& outHostMat, void* hostCudaStream) {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    return impl_->downloadDeviceLocked(devPtr, width, height, devRowBytes, bitDepth, outHostMat, hostCudaStream);
+}
+
+bool GpuWarperCuda::uploadDeviceBuffer(const cv::Mat& hostMat, void* devPtr, int width, int height,
+                                       int devRowBytes, int bitDepth, void* hostCudaStream) {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    return impl_->uploadDeviceLocked(hostMat, devPtr, width, height, devRowBytes, bitDepth, hostCudaStream);
 }
 
 bool GpuWarperCuda::warpHostBuffers(const cv::Mat& srcMat,

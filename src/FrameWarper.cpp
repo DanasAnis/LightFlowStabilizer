@@ -1421,6 +1421,17 @@ void drawSelectedOverlay(const ImageView& dst, const SolvedFrame& solved, const 
 
 } // namespace
 
+void FrameWarper::drawOverlay(const ImageView& dst,
+                              const SolvedFrame& solved,
+                              const WarpRenderOptions& opts) {
+    if (!dst.valid || dst.width <= 0 || dst.height <= 0 || dst.mat.empty()) {
+        return;
+    }
+    if (opts.overlayMode != OverlayMode::Off) {
+        drawSelectedOverlay(dst, solved, opts);
+    }
+}
+
 void FrameWarper::copyExact(const ImageView& src, const ImageView& dst) {
     if (!src.valid || !dst.valid || src.width <= 0 || src.height <= 0 || dst.width <= 0 || dst.height <= 0) {
         return;

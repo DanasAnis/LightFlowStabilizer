@@ -46,6 +46,11 @@ public:
 
     // Bit-exact passthrough copy handling matching or mismatched row orientation.
     static void copyExact(const ImageView& src, const ImageView& dst);
+
+    // Composite selected Motion Guide / Diagnostics HUD overlay onto an already-rendered host frame.
+    static void drawOverlay(const ImageView& dst,
+                            const SolvedFrame& solved,
+                            const WarpRenderOptions& opts);
 };
 
 } // namespace lfstab

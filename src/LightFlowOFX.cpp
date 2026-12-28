@@ -1634,12 +1634,27 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
         }
     }
 
-    // 2. If analysis was deferred from instanceChanged -> execute cleanly here inside render()!
+    // 2. Check if host requested Zero-Copy OpenFX CUDA or OpenGL GPU Rendering before touching clipGetImage!
+    //    CRITICAL: When cudaEnabled != 0 or openGLEnabled != 0, clipGetImage returns GPU VRAM pointers
+    //    (or requires GL texture loading), NEVER CPU RAM pointers. We must NEVER fall through to the
+    //    CPU-buffer path when either flag is set!
+    int cudaEnabled = 0;
+    int openGLEnabled = 0;
+    gPropSuite->propGetInt(inArgs, kOfxImageEffectPropCudaEnabled, 0, &cudaEnabled);
+    gPropSuite->propGetInt(inArgs, kOfxImageEffectPropOpenGLEnabled, 0, &openGLEnabled);
+
+    // 3. If analysis was deferred from instanceChanged -> execute cleanly here inside CPU render()!
     bool doDeferredAnalysis = false;
     {
         std::lock_guard<std::mutex> lk(inst->mtx);
-        doDeferredAnalysis = inst->pendingRenderAnalysis;
-        inst->pendingRenderAnalysis = false;
+        if (inst->pendingRenderAnalysis) {
+            if (cudaEnabled != 0 || openGLEnabled != 0) {
+                // Keep pendingRenderAnalysis armed and ask the GPU host to retry on CPU for analysis.
+                return (cudaEnabled != 0) ? kOfxStatGPURenderFailed : kOfxStatGLRenderFailed;
+            }
+            doDeferredAnalysis = true;
+            inst->pendingRenderAnalysis = false;
+        }
     }
 
     if (doDeferredAnalysis) {
@@ -1666,11 +1681,6 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
         }
     }
 
-    // 3. Check if host requested Zero-Copy OpenFX CUDA or OpenGL GPU Rendering!
-    int cudaEnabled = 0;
-    int openGLEnabled = 0;
-    gPropSuite->propGetInt(inArgs, kOfxImageEffectPropCudaEnabled, 0, &cudaEnabled);
-    gPropSuite->propGetInt(inArgs, kOfxImageEffectPropOpenGLEnabled, 0, &openGLEnabled);
     const AccelMode accelMode = static_cast<AccelMode>(
         std::clamp(getIntParam(pSet, kParamAccelMode, time, 0), 0, 3));
     const OverlayMode overlayMode = static_cast<OverlayMode>(
@@ -1707,164 +1717,237 @@ OfxStatus actionRender(OfxImageEffectHandle instance,
         return false;
     };
 
-    // Tier 1A: Zero-Copy OpenFX CUDA Render (host hands VRAM pointers + optional cudaStream_t)
-    // When visual overlays are active, route through the host-buffered CUDA/Vulkan/CPU path so
-    // Motion Guide & Diagnostics HUD composite cleanly on every host.
-    if (cudaEnabled != 0 && overlayMode == OverlayMode::Off &&
-        accelMode != AccelMode::ForceCpu && accelMode != AccelMode::ForceVulkan) {
-        bool canUseCuda = false;
+    // Tier 1A: Zero-Copy OpenFX CUDA Render (host hands GPU VRAM pointers + optional cudaStream_t)
+    // MUST handle ALL cudaEnabled != 0 calls and NEVER fall through to CPU buffer access!
+    if (cudaEnabled != 0) {
+        bool isStreaming = false;
         {
             std::lock_guard<std::mutex> lk(inst->mtx);
-            canUseCuda = !inst->streamingMode;
+            isStreaming = inst->streamingMode;
         }
-        if (canUseCuda) {
-            OfxPropertySetHandle dstImg = nullptr;
-            OfxPropertySetHandle srcImg = nullptr;
-            if (gEffectSuite->clipGetImage(dstClip, time, nullptr, &dstImg) == kOfxStatOK && dstImg) {
-                if (gEffectSuite->clipGetImage(srcClip, time, nullptr, &srcImg) == kOfxStatOK && srcImg) {
-                    void* srcPtr = nullptr;
-                    void* dstPtr = nullptr;
-                    int srcBounds[4] = {0}, dstBounds[4] = {0};
-                    int srcRowBytes = 0, dstRowBytes = 0;
-                    char* depthStr = nullptr;
-                    gPropSuite->propGetPointer(srcImg, kOfxImagePropData, 0, &srcPtr);
-                    gPropSuite->propGetPointer(dstImg, kOfxImagePropData, 0, &dstPtr);
-                    gPropSuite->propGetIntN(srcImg, kOfxImagePropBounds, 4, srcBounds);
-                    gPropSuite->propGetIntN(dstImg, kOfxImagePropBounds, 4, dstBounds);
-                    gPropSuite->propGetInt(srcImg, kOfxImagePropRowBytes, 0, &srcRowBytes);
-                    gPropSuite->propGetInt(dstImg, kOfxImagePropRowBytes, 0, &dstRowBytes);
-                    gPropSuite->propGetString(srcImg, kOfxImageEffectPropPixelDepth, 0, &depthStr);
+        if (isStreaming) {
+            return kOfxStatGPURenderFailed;
+        }
 
-                    void* cudaStream = nullptr;
-                    gPropSuite->propGetPointer(inArgs, kOfxImageEffectPropCudaStream, 0, &cudaStream);
+        OfxPropertySetHandle dstImg = nullptr;
+        OfxPropertySetHandle srcImg = nullptr;
+        if (gEffectSuite->clipGetImage(dstClip, time, nullptr, &dstImg) == kOfxStatOK && dstImg) {
+            if (gEffectSuite->clipGetImage(srcClip, time, nullptr, &srcImg) == kOfxStatOK && srcImg) {
+                void* srcPtr = nullptr;
+                void* dstPtr = nullptr;
+                int srcBounds[4] = {0}, dstBounds[4] = {0};
+                int srcRowBytes = 0, dstRowBytes = 0;
+                char* depthStr = nullptr;
+                gPropSuite->propGetPointer(srcImg, kOfxImagePropData, 0, &srcPtr);
+                gPropSuite->propGetPointer(dstImg, kOfxImagePropData, 0, &dstPtr);
+                gPropSuite->propGetIntN(srcImg, kOfxImagePropBounds, 4, srcBounds);
+                gPropSuite->propGetIntN(dstImg, kOfxImagePropBounds, 4, dstBounds);
+                gPropSuite->propGetInt(srcImg, kOfxImagePropRowBytes, 0, &srcRowBytes);
+                gPropSuite->propGetInt(dstImg, kOfxImagePropRowBytes, 0, &dstRowBytes);
+                gPropSuite->propGetString(srcImg, kOfxImageEffectPropPixelDepth, 0, &depthStr);
 
-                    const int srcW = srcBounds[2] - srcBounds[0];
-                    const int srcH = srcBounds[3] - srcBounds[1];
-                    const int dstW = dstBounds[2] - dstBounds[0];
-                    const int dstH = dstBounds[3] - dstBounds[1];
-                    int bitDepth = 8;
-                    if (depthStr && std::strcmp(depthStr, kOfxBitDepthFloat) == 0) bitDepth = 32;
-                    else if (depthStr && std::strcmp(depthStr, kOfxBitDepthShort) == 0) bitDepth = 16;
+                void* cudaStream = nullptr;
+                gPropSuite->propGetPointer(inArgs, kOfxImageEffectPropCudaStream, 0, &cudaStream);
 
-                    if (srcPtr && dstPtr && srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 &&
-                        srcRowBytes > 0 && dstRowBytes > 0) {
-                        const double aspect = static_cast<double>(dstW) / static_cast<double>(std::max(1, dstH));
-                        SolveSettings ss = readSolveSettings(pSet, time, aspect);
-                        WarpRenderOptions warpOpts;
-                        warpOpts.quality     = resolveEffectiveQuality(pSet, time);
-                        warpOpts.accelMode   = accelMode;
-                        warpOpts.overlayMode = overlayMode;
-                        warpOpts.edgeFill  = (ss.zoomMode != ZoomMode::Off)
-                                                 ? EdgeFillMode::Replicate
-                                                 : static_cast<EdgeFillMode>(std::clamp(getIntParam(pSet, kParamEdgeFill, time, 0), 0, 2));
-                        warpOpts.splitWipe = std::clamp(getDoubleParam(pSet, kParamSplitWipe, time, 1.0), 0.0, 1.0);
+                const int srcW = srcBounds[2] - srcBounds[0];
+                const int srcH = srcBounds[3] - srcBounds[1];
+                const int dstW = dstBounds[2] - dstBounds[0];
+                const int dstH = dstBounds[3] - dstBounds[1];
+                int bitDepth = 8;
+                if (depthStr && std::strcmp(depthStr, kOfxBitDepthFloat) == 0) bitDepth = 32;
+                else if (depthStr && std::strcmp(depthStr, kOfxBitDepthShort) == 0) bitDepth = 16;
 
-                        SolvedFrame solvedFrame;
-                        std::string hudStr;
-                        resolveFrame(ss, solvedFrame, hudStr);
+                if (srcPtr && dstPtr && srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0 &&
+                    srcRowBytes > 0 && dstRowBytes > 0) {
+                    const double aspect = static_cast<double>(dstW) / static_cast<double>(std::max(1, dstH));
+                    SolveSettings ss = readSolveSettings(pSet, time, aspect);
+                    WarpRenderOptions warpOpts;
+                    warpOpts.quality     = resolveEffectiveQuality(pSet, time);
+                    warpOpts.accelMode   = accelMode;
+                    warpOpts.overlayMode = overlayMode;
+                    warpOpts.edgeFill  = (ss.zoomMode != ZoomMode::Off)
+                                             ? EdgeFillMode::Replicate
+                                             : static_cast<EdgeFillMode>(std::clamp(getIntParam(pSet, kParamEdgeFill, time, 0), 0, 2));
+                    warpOpts.splitWipe = std::clamp(getDoubleParam(pSet, kParamSplitWipe, time, 1.0), 0.0, 1.0);
 
-                        // Positive rowBytes in OpenFX means row 0 = BOTTOM -> conjugate by FlipY
-                        const NormDims srcDims = NormDims::fromSize(srcW, srcH);
-                        const NormDims dstDims = NormDims::fromSize(dstW, dstH);
-                        const cv::Matx33d H_inv_px = normToPixelHomography(
-                            flipYHomography(solvedFrame.invWarpNorm), srcDims, dstDims);
+                    SolvedFrame solvedFrame;
+                    std::string hudStr;
+                    const bool hasMotion = resolveFrame(ss, solvedFrame, hudStr);
 
-                        bool cuOk = sharedCudaWarper().warpDeviceBuffers(
-                            srcPtr, srcW, srcH, srcRowBytes,
-                            dstPtr, dstW, dstH, dstRowBytes,
-                            bitDepth, H_inv_px, warpOpts, (bitDepth == 32), cudaStream);
+                    const bool needHudText = (overlayMode == OverlayMode::DiagnosticsHud ||
+                                              overlayMode == OverlayMode::Both);
+                    if (needHudText) {
+                        if (!hasMotion) {
+                            warpOpts.hudText = "Not analyzed - Click Stabilize";
+                        } else {
+                            std::ostringstream oss;
+                            oss << hudStr << " | F:" << frameIdx
+                                << " | Z:" << std::fixed << std::setprecision(1)
+                                << ((solvedFrame.appliedZoom - 1.0) * 100.0) << "% | CUDA Zero-Copy";
+                            if (solvedFrame.dampingAlpha < 0.99) {
+                                oss << " [CropClamp " << static_cast<int>(std::round(solvedFrame.dampingAlpha * 100.0)) << "%]";
+                            }
+                            warpOpts.hudText = oss.str();
+                        }
+                    }
 
+                    // If user explicitly forced CPU or Vulkan while host handed CUDA VRAM pointers,
+                    // transfer safely via D2H -> FrameWarper -> H2D instead of dereferencing VRAM!
+                    if (accelMode == AccelMode::ForceCpu || accelMode == AccelMode::ForceVulkan) {
+                        cv::Mat hostSrc;
+                        bool ok = sharedCudaWarper().downloadDeviceBuffer(
+                            srcPtr, srcW, srcH, srcRowBytes, bitDepth, hostSrc, cudaStream);
+                        std::string backendUsed;
+                        if (ok) {
+                            cv::Mat hostDst(dstH, dstW, hostSrc.type());
+                            ImageView srcView{hostSrc, srcW, srcH, bitDepth, /*bottomUp=*/false, true};
+                            ImageView dstView{hostDst, dstW, dstH, bitDepth, /*bottomUp=*/false, true};
+                            if (!hasMotion && ss.manualZoomPct <= 0.001) {
+                                FrameWarper::copyExact(srcView, dstView);
+                                FrameWarper::drawOverlay(dstView, solvedFrame, warpOpts);
+                                backendUsed = "Passthrough";
+                            } else {
+                                FrameWarper::renderFrame(srcView, dstView, solvedFrame, warpOpts, &backendUsed);
+                            }
+                            ok = sharedCudaWarper().uploadDeviceBuffer(
+                                hostDst, dstPtr, dstW, dstH, dstRowBytes, bitDepth, cudaStream);
+                        }
                         gEffectSuite->clipReleaseImage(srcImg);
                         gEffectSuite->clipReleaseImage(dstImg);
-                        if (cuOk) {
-                            std::lock_guard<std::mutex> lk(inst->mtx);
-                            inst->lastBackend = "CUDA Zero-Copy (" + sharedCudaWarper().deviceName() + ")";
-                            const std::string eng = "\xE2\x97\x8F GPU (CUDA)";
-                            if (inst->engineText != eng) {
-                                inst->engineText = eng;
-                                inst->dirtyEngineParam = true;
+                        if (ok) {
+                            if (!backendUsed.empty()) {
+                                std::lock_guard<std::mutex> lk(inst->mtx);
+                                inst->lastBackend = backendUsed;
+                                std::string eng = formatEngineIndicatorFromBackend(backendUsed);
+                                if (!eng.empty() && inst->engineText != eng) {
+                                    inst->engineText = eng;
+                                    inst->dirtyEngineParam = true;
+                                }
                             }
                             return kOfxStatOK;
                         }
                         return kOfxStatGPURenderFailed;
                     }
-                    gEffectSuite->clipReleaseImage(srcImg);
-                }
-                gEffectSuite->clipReleaseImage(dstImg);
-            }
-            return kOfxStatGPURenderFailed;
-        }
-    }
 
-    // Tier 1B: Zero-Copy OpenFX OpenGL Render (NVIDIA, AMD Mesa, Intel Mesa)
-    if (openGLEnabled != 0 && overlayMode == OverlayMode::Off &&
-        gOpenGLSuite != nullptr && accelMode != AccelMode::ForceCpu) {
-        bool canUseGL = false;
-        {
-            std::lock_guard<std::mutex> lk(inst->mtx);
-            canUseGL = !inst->streamingMode;
-        }
-        if (canUseGL) {
-            OfxPropertySetHandle dstTex = nullptr;
-            OfxPropertySetHandle srcTex = nullptr;
-            if (gOpenGLSuite->clipLoadTexture(dstClip, time, nullptr, nullptr, &dstTex) == kOfxStatOK && dstTex) {
-                if (gOpenGLSuite->clipLoadTexture(srcClip, time, nullptr, nullptr, &srcTex) == kOfxStatOK && srcTex) {
-                    int srcTexId = 0, srcTexTarget = 0;
-                    int srcBounds[4] = {0, 0, 0, 0};
-                    int dstBounds[4] = {0, 0, 0, 0};
-                    gPropSuite->propGetInt(srcTex, kOfxImageEffectPropOpenGLTextureIndex, 0, &srcTexId);
-                    gPropSuite->propGetInt(srcTex, kOfxImageEffectPropOpenGLTextureTarget, 0, &srcTexTarget);
-                    gPropSuite->propGetIntN(srcTex, kOfxImagePropBounds, 4, srcBounds);
-                    if (gPropSuite->propGetIntN(dstTex, kOfxImagePropBounds, 4, dstBounds) != kOfxStatOK ||
-                        (dstBounds[2] - dstBounds[0]) <= 0 || (dstBounds[3] - dstBounds[1]) <= 0) {
-                        std::memcpy(dstBounds, srcBounds, sizeof(dstBounds));
+                    // Standard Zero-Copy CUDA VRAM warp (positive rowBytes = row 0 is BOTTOM -> conjugate by FlipY)
+                    const NormDims srcDims = NormDims::fromSize(srcW, srcH);
+                    const NormDims dstDims = NormDims::fromSize(dstW, dstH);
+                    const cv::Matx33d H_inv_px = normToPixelHomography(
+                        flipYHomography(solvedFrame.invWarpNorm), srcDims, dstDims);
+
+                    bool cuOk = sharedCudaWarper().warpDeviceBuffers(
+                        srcPtr, srcW, srcH, srcRowBytes,
+                        dstPtr, dstW, dstH, dstRowBytes,
+                        bitDepth, H_inv_px, warpOpts, (bitDepth == 32), cudaStream);
+
+                    // Composite visual overlays safely via D2H -> drawOverlay -> H2D on host CUDA stream
+                    if (cuOk && overlayMode != OverlayMode::Off) {
+                        cv::Mat hostDst;
+                        if (sharedCudaWarper().downloadDeviceBuffer(
+                                dstPtr, dstW, dstH, dstRowBytes, bitDepth, hostDst, cudaStream)) {
+                            ImageView hostDstView{hostDst, dstW, dstH, bitDepth, /*bottomUp=*/false, true};
+                            FrameWarper::drawOverlay(hostDstView, solvedFrame, warpOpts);
+                            sharedCudaWarper().uploadDeviceBuffer(
+                                hostDst, dstPtr, dstW, dstH, dstRowBytes, bitDepth, cudaStream);
+                        }
                     }
 
-                    const int srcW = srcBounds[2] - srcBounds[0];
-                    const int srcH = srcBounds[3] - srcBounds[1];
-                    const int dstW = dstBounds[2] - dstBounds[0];
-                    const int dstH = dstBounds[3] - dstBounds[1];
-                    const double aspect = static_cast<double>(dstW) / static_cast<double>(std::max(1, dstH));
-
-                    SolveSettings ss = readSolveSettings(pSet, time, aspect);
-                    WarpRenderOptions warpOpts;
-                    warpOpts.quality     = resolveEffectiveQuality(pSet, time);
-                    warpOpts.accelMode   = accelMode;
-                    warpOpts.edgeFill    = (ss.zoomMode != ZoomMode::Off)
-                                               ? EdgeFillMode::Replicate
-                                               : static_cast<EdgeFillMode>(std::clamp(getIntParam(pSet, kParamEdgeFill, time, 0), 0, 2));
-                    warpOpts.splitWipe   = std::clamp(getDoubleParam(pSet, kParamSplitWipe, time, 1.0), 0.0, 1.0);
-                    warpOpts.overlayMode = overlayMode;
-
-                    SolvedFrame solvedFrame;
-                    std::string hudStr;
-                    resolveFrame(ss, solvedFrame, hudStr);
-
-                    bool glOk = inst->glWarper.renderTexture(
-                        static_cast<uint32_t>(srcTexId),
-                        static_cast<uint32_t>(srcTexTarget),
-                        srcW, srcH, dstW, dstH, solvedFrame, warpOpts
-                    );
-
-                    gOpenGLSuite->clipFreeTexture(srcTex);
-                    gOpenGLSuite->clipFreeTexture(dstTex);
-
-                    if (glOk) {
+                    gEffectSuite->clipReleaseImage(srcImg);
+                    gEffectSuite->clipReleaseImage(dstImg);
+                    if (cuOk) {
+                        const std::string devName = sharedCudaWarper().deviceName();
                         std::lock_guard<std::mutex> lk(inst->mtx);
-                        inst->lastBackend = "OpenGL GPU (" + inst->glWarper.rendererName() + ")";
-                        const std::string eng = "\xE2\x97\x8F GPU (OpenGL)";
+                        inst->lastBackend = devName.empty()
+                                                ? "CUDA Zero-Copy"
+                                                : ("CUDA Zero-Copy (" + devName + ")");
+                        const std::string eng = "\xE2\x97\x8F GPU (CUDA)";
                         if (inst->engineText != eng) {
                             inst->engineText = eng;
                             inst->dirtyEngineParam = true;
                         }
                         return kOfxStatOK;
                     }
-                    return kOfxStatGLRenderFailed;
+                    return kOfxStatGPURenderFailed;
                 }
-                gOpenGLSuite->clipFreeTexture(dstTex);
+                gEffectSuite->clipReleaseImage(srcImg);
             }
+            gEffectSuite->clipReleaseImage(dstImg);
+        }
+        return kOfxStatGPURenderFailed;
+    }
+
+    // Tier 1B: Zero-Copy OpenFX OpenGL Render (NVIDIA, AMD Mesa, Intel Mesa)
+    // MUST handle ALL openGLEnabled != 0 calls and NEVER fall through to CPU buffer access!
+    if (openGLEnabled != 0) {
+        bool isStreaming = false;
+        {
+            std::lock_guard<std::mutex> lk(inst->mtx);
+            isStreaming = inst->streamingMode;
+        }
+        if (overlayMode != OverlayMode::Off || gOpenGLSuite == nullptr ||
+            accelMode == AccelMode::ForceCpu || isStreaming) {
             return kOfxStatGLRenderFailed;
         }
+
+        OfxPropertySetHandle dstTex = nullptr;
+        OfxPropertySetHandle srcTex = nullptr;
+        if (gOpenGLSuite->clipLoadTexture(dstClip, time, nullptr, nullptr, &dstTex) == kOfxStatOK && dstTex) {
+            if (gOpenGLSuite->clipLoadTexture(srcClip, time, nullptr, nullptr, &srcTex) == kOfxStatOK && srcTex) {
+                int srcTexId = 0, srcTexTarget = 0;
+                int srcBounds[4] = {0, 0, 0, 0};
+                int dstBounds[4] = {0, 0, 0, 0};
+                gPropSuite->propGetInt(srcTex, kOfxImageEffectPropOpenGLTextureIndex, 0, &srcTexId);
+                gPropSuite->propGetInt(srcTex, kOfxImageEffectPropOpenGLTextureTarget, 0, &srcTexTarget);
+                gPropSuite->propGetIntN(srcTex, kOfxImagePropBounds, 4, srcBounds);
+                if (gPropSuite->propGetIntN(dstTex, kOfxImagePropBounds, 4, dstBounds) != kOfxStatOK ||
+                    (dstBounds[2] - dstBounds[0]) <= 0 || (dstBounds[3] - dstBounds[1]) <= 0) {
+                    std::memcpy(dstBounds, srcBounds, sizeof(dstBounds));
+                }
+
+                const int srcW = srcBounds[2] - srcBounds[0];
+                const int srcH = srcBounds[3] - srcBounds[1];
+                const int dstW = dstBounds[2] - dstBounds[0];
+                const int dstH = dstBounds[3] - dstBounds[1];
+                const double aspect = static_cast<double>(dstW) / static_cast<double>(std::max(1, dstH));
+
+                SolveSettings ss = readSolveSettings(pSet, time, aspect);
+                WarpRenderOptions warpOpts;
+                warpOpts.quality     = resolveEffectiveQuality(pSet, time);
+                warpOpts.accelMode   = accelMode;
+                warpOpts.edgeFill    = (ss.zoomMode != ZoomMode::Off)
+                                           ? EdgeFillMode::Replicate
+                                           : static_cast<EdgeFillMode>(std::clamp(getIntParam(pSet, kParamEdgeFill, time, 0), 0, 2));
+                warpOpts.splitWipe   = std::clamp(getDoubleParam(pSet, kParamSplitWipe, time, 1.0), 0.0, 1.0);
+                warpOpts.overlayMode = overlayMode;
+
+                SolvedFrame solvedFrame;
+                std::string hudStr;
+                resolveFrame(ss, solvedFrame, hudStr);
+
+                bool glOk = inst->glWarper.renderTexture(
+                    static_cast<uint32_t>(srcTexId),
+                    static_cast<uint32_t>(srcTexTarget),
+                    srcW, srcH, dstW, dstH, solvedFrame, warpOpts
+                );
+
+                gOpenGLSuite->clipFreeTexture(srcTex);
+                gOpenGLSuite->clipFreeTexture(dstTex);
+
+                if (glOk) {
+                    std::lock_guard<std::mutex> lk(inst->mtx);
+                    inst->lastBackend = "OpenGL GPU (" + inst->glWarper.rendererName() + ")";
+                    const std::string eng = "\xE2\x97\x8F GPU (OpenGL)";
+                    if (inst->engineText != eng) {
+                        inst->engineText = eng;
+                        inst->dirtyEngineParam = true;
+                    }
+                    return kOfxStatOK;
+                }
+                return kOfxStatGLRenderFailed;
+            }
+            gOpenGLSuite->clipFreeTexture(dstTex);
+        }
+        return kOfxStatGLRenderFailed;
     }
 
     // 4. Standard CPU-buffer path (accelerated by CUDA GPU -> Vulkan GPU -> Fast Multi-Core SIMD CPU)
