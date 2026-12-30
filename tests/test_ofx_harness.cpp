@@ -994,7 +994,11 @@ int main(int argc, char** argv) {
                 trainFrames.push_back(std::move(frame));
             }
             gSim.srcFrames = trainFrames;
+            // 640x360 is already proxy-sized (bottom-left quadrant is only ~147x152 px); track at 1/1 size
+            // so macOS SSE3 / Linux AVX2 / Win64 MSVC all see the same stable corner detail.
+            instA->paramSet.params["trackQuality"]->intVal = 0;
             clickButton(*instA, "analyzeBtn", 0.0);
+            instA->paramSet.params["trackQuality"]->intVal = 1;
             instA->paramSet.params["mode"]->intVal = 1;       // Similarity
             instA->paramSet.params["cameraLock"]->intVal = 1; // Camera Lock ON
             instA->paramSet.params["zoomMode"]->intVal = 0;   // Auto Fixed
@@ -1055,7 +1059,9 @@ int main(int argc, char** argv) {
                 frames.push_back(std::move(frame));
             }
             gSim.srcFrames = frames;
+            instA->paramSet.params["trackQuality"]->intVal = 0;
             clickButton(*instA, "analyzeBtn", 0.0);
+            instA->paramSet.params["trackQuality"]->intVal = 1;
             instA->paramSet.params["mode"]->intVal = 1;       // Similarity
             instA->paramSet.params["cameraLock"]->intVal = 1; // Camera Lock ON
             instA->paramSet.params["zoomMode"]->intVal = 0;   // Auto Fixed
